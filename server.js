@@ -1,821 +1,2234 @@
-package com.example.chingolive
+import express from "express";
+import { AccessToken } from "livekit-server-sdk";
+import admin from "firebase-admin";
 
-import android.net.Uri
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.util.Base64
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Backpack
-import androidx.compose.material.icons.filled.Badge
-import androidx.compose.material.icons.filled.Casino
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Paid
-import androidx.compose.material.icons.filled.SportsEsports
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Store
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.ListenerRegistration
-import com.google.firebase.firestore.SetOptions
-import com.google.firebase.auth.FirebaseUser
-import coil.compose.AsyncImage
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import org.json.JSONObject
-import java.io.IOException
-import java.text.NumberFormat
-import java.util.UUID
-import java.util.Locale
-import java.util.concurrent.TimeUnit
+const app = express();
+app.use((req, res, next) => {
+    res.setHeader("X-KK-Server", "KK-LIVE-RECHARGE-CHECK-1");
+    console.log("KK LIVE REQUEST:", req.method, req.originalUrl);
+    next();
+});
+app.use(express.json({ limit: "8mb" }));
 
-private val ProfileBackground = Color(0xFF080706)
-private val ProfilePanel = Color(0xFF17120B)
-private val ProfileGold = Color(0xFFFFC44D)
-private val ProfileMuted = Color(0xFFBDB6AC)
+// =====================================
+// ENVIRONMENT VARIABLES
+// =====================================
 
-private const val PROFILE_UPLOAD_URL =
-    "https://kk-live-server.vercel.app/upload/profile-photo"
-private val profileUploadClient = OkHttpClient.Builder()
-    .connectTimeout(30, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
-    .writeTimeout(60, TimeUnit.SECONDS)
-    .build()
-private val profileMainHandler = Handler(Looper.getMainLooper())
+const LIVEKIT_URL = process.env.LIVEKIT_URL;
+const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY;
+const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET;
 
-private data class ProfileUserData(
-    val name: String = "User",
-    val coins: Long = 0L,
-    val vipLevel: Int = 0,
-    val uid: String = "",
-    val country: String = "",
-    val photoUrl: String = ""
-)
+const ADMIN_UID = process.env.ADMIN_UID;
 
-private fun uploadProfilePhotoWithImageKit(
-    context: Context,
-    user: FirebaseUser,
-    uri: Uri,
-    onResult: (Boolean, String) -> Unit
-) {
+const IMAGEKIT_PUBLIC_KEY = process.env.IMAGEKIT_PUBLIC_KEY;
+const IMAGEKIT_PRIVATE_KEY = process.env.IMAGEKIT_PRIVATE_KEY?.trim();
+const IMAGEKIT_URL_ENDPOINT = process.env.IMAGEKIT_URL_ENDPOINT;
+
+const CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME?.trim();
+const CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY?.trim();
+const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET?.trim();
+
+// =====================================
+// FIREBASE INITIALIZATION
+// =====================================
+
+let firebaseReady = false;
+
+try {
+    if (!admin.apps.length) {
+        const serviceAccount = JSON.parse(
+            process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+        );
+
+        admin.initializeApp({
+            credential: admin.credential.cert(serviceAccount)
+        });
+    }
+
+    firebaseReady = true;
+    console.log("Firebase initialized successfully.");
+} catch (error) {
+    console.error("Firebase initialization error:", error.message);
+}
+
+const db = firebaseReady ? admin.firestore() : null;
+
+// =====================================
+// GIFTS
+// =====================================
+
+const GIFTS = [
+    { id: "rose", name: "Rose", price: 50, emoji: "🌹" },
+    { id: "heart", name: "Heart", price: 200, emoji: "❤️" },
+    { id: "diamond", name: "Diamond", price: 500, emoji: "💎" },
+    { id: "crown", name: "Crown", price: 1000, emoji: "👑" },
+    { id: "rocket", name: "Rocket", price: 5000, emoji: "🚀" },
+    { id: "lion", name: "Lion", price: 10000, emoji: "🦁" }
+];
+
+// =====================================
+// RECHARGE PACKAGES
+// =====================================
+
+const RECHARGE_PACKAGES = {
+    100: 4000,
+    500: 20000,
+    1000: 40000,
+    2000: 80000,
+    5000: 200000
+};
+
+// =====================================
+// VIP PLANS
+// =====================================
+
+const VIP_PLANS = {
+    1: { level: 1, name: "VIP 1", price: 10000 },
+    2: { level: 2, name: "VIP 2", price: 40000 },
+    3: { level: 3, name: "VIP 3", price: 100000 },
+    4: { level: 4, name: "VIP 4", price: 160000 },
+    5: { level: 5, name: "VIP 5", price: 230000 },
+    6: { level: 6, name: "VIP 6", price: 310000 },
+    7: { level: 7, name: "VIP 7", price: 400000 },
+    8: { level: 8, name: "VIP 8", price: 500000 },
+    9: { level: 9, name: "VIP 9", price: 610000 },
+    10: { level: 10, name: "VIP 10", price: 730000 },
+    11: { level: 11, name: "VIP 11", price: 860000 },
+    12: { level: 12, name: "VIP 12", price: 1000000 }
+};
+
+// =====================================
+// WITHDRAWAL SETTINGS
+// =====================================
+
+const WITHDRAWAL_GIFT_COINS = 200000;
+const WITHDRAWAL_DIAMONDS = 60000;
+const WITHDRAWAL_AMOUNT = 1500;
+
+// =====================================
+// HELPERS
+// =====================================
+
+function validText(value, maxLength = 200) {
+    return typeof value === "string" &&
+        value.trim().length > 0 &&
+        value.trim().length <= maxLength;
+}
+
+function validUid(value) {
+    return typeof value === "string" &&
+        value.length >= 5 &&
+        value.length <= 150;
+}
+
+function dateValue() {
+    return admin.firestore.FieldValue.serverTimestamp();
+}
+
+function sendError(res, status, message) {
+    return res.status(status).json({
+        success: false,
+        message
+    });
+}
+
+// =====================================
+// AUTHENTICATION
+// =====================================
+
+async function authenticateUser(req, res, next) {
     try {
-        val input = context.contentResolver.openInputStream(uri)
-        if (input == null) {
-            onResult(false, "Cannot read the selected photo.")
-            return
+        if (!firebaseReady) {
+            return sendError(res, 500, "Firebase is not configured.");
         }
 
-        val imageBytes = input.use { it.readBytes() }
-        if (imageBytes.isEmpty() || imageBytes.size > 3 * 1024 * 1024) {
-            onResult(false, "Choose a photo smaller than 3 MB.")
-            return
+        const authHeader = req.headers.authorization;
+
+        if (!authHeader || !authHeader.startsWith("Bearer ")) {
+            return sendError(res, 401, "Authentication token required.");
         }
 
-        val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
-        if (mimeType !in listOf("image/jpeg", "image/png", "image/webp")) {
-            onResult(false, "Choose a JPG, PNG, or WEBP photo.")
-            return
-        }
+        const token = authHeader.substring(7);
+        req.user = await admin.auth().verifyIdToken(token);
 
-        user.getIdToken(true)
-            .addOnSuccessListener { tokenResult ->
-                val token = tokenResult.token
-                if (token.isNullOrBlank()) {
-                    onResult(false, "Login token is missing. Please sign in again.")
-                    return@addOnSuccessListener
-                }
-
-                val bodyJson = JSONObject().apply {
-                    put("file", Base64.encodeToString(imageBytes, Base64.NO_WRAP))
-                    put("fileName", "profile_${user.uid}_${UUID.randomUUID()}")
-                    put("mimeType", mimeType)
-                }
-                val body = bodyJson.toString().toRequestBody(
-                    "application/json; charset=utf-8".toMediaType()
-                )
-                val request = Request.Builder()
-                    .url(PROFILE_UPLOAD_URL)
-                    .addHeader("Authorization", "Bearer $token")
-                    .post(body)
-                    .build()
-
-                profileUploadClient.newCall(request).enqueue(object : Callback {
-                    override fun onFailure(call: Call, error: IOException) {
-                        profileMainHandler.post {
-                            onResult(false, "ImageKit upload failed: ${error.message}")
-                        }
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        response.use {
-                            val responseText = it.body?.string().orEmpty()
-                            val httpSuccess = it.isSuccessful
-                            profileMainHandler.post {
-                                try {
-                                    val result = JSONObject(responseText)
-                                    val imageUrl = result.optString("url")
-                                    if (httpSuccess && imageUrl.startsWith("https://ik.imagekit.io/")) {
-                                        onResult(true, imageUrl)
-                                    } else {
-                                        onResult(
-                                            false,
-                                            result.optString("message").ifBlank {
-                                                "ImageKit did not return a photo URL."
-                                            }
-                                        )
-                                    }
-                                } catch (_: Exception) {
-                                    onResult(false, "The upload server returned an unreadable response.")
-                                }
-                            }
-                        }
-                    }
-                })
-            }
-            .addOnFailureListener { error ->
-                onResult(false, error.localizedMessage ?: "Could not verify your login.")
-            }
-    } catch (error: Exception) {
-        onResult(false, error.localizedMessage ?: "Could not read the selected photo.")
+        next();
+    } catch (error) {
+        console.error("Authentication error:", error.message);
+        return sendError(res, 401, "Invalid or expired login token.");
     }
 }
 
-@Composable
-fun ProfileScreen(
-    onLogout: () -> Unit = {},
-    onNavigate: (String) -> Unit = {},
-    onOpenVip: () -> Unit = { onNavigate("VIP Center") },
-    onOpenHost: () -> Unit = { onNavigate("Host Center") }
-) {
-    var userData by remember {
-        mutableStateOf(ProfileUserData())
-    }
-    var photoUploading by remember { mutableStateOf(false) }
-    var photoMessage by remember { mutableStateOf("") }
-
-    val context = LocalContext.current
-    val currentUser = FirebaseAuth.getInstance().currentUser
-    val uid = currentUser?.uid.orEmpty()
-
-    val photoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { selectedPhoto: Uri? ->
-        if (selectedPhoto != null && currentUser != null && uid.isNotBlank()) {
-            photoUploading = true
-            photoMessage = ""
-            uploadProfilePhotoWithImageKit(context, currentUser, selectedPhoto) { success, result ->
-                if (!success) {
-                    photoUploading = false
-                    photoMessage = result
-                } else {
-                    FirebaseFirestore.getInstance()
-                        .collection("users")
-                        .document(uid)
-                        .set(mapOf("photoUrl" to result), SetOptions.merge())
-                        .addOnSuccessListener {
-                            userData = userData.copy(photoUrl = result)
-                            photoUploading = false
-                            photoMessage = "Profile photo updated"
-                        }
-                        .addOnFailureListener { error ->
-                            photoUploading = false
-                            photoMessage = error.localizedMessage ?: "Could not save photo URL"
-                        }
-                }
-            }
-        }
+function requireFirebase(req, res, next) {
+    if (!firebaseReady) {
+        return sendError(res, 500, "Firebase is not configured.");
     }
 
-    DisposableEffect(uid) {
-        var registration: ListenerRegistration? = null
-
-        if (uid.isNotBlank()) {
-            registration = FirebaseFirestore.getInstance()
-                .collection("users")
-                .document(uid)
-                .addSnapshotListener { snapshot, error ->
-                    if (error == null && snapshot != null && snapshot.exists()) {
-                        userData = ProfileUserData(
-                            name = snapshot.getString("name")
-                                ?: currentUser?.displayName
-                                ?: "User",
-                            coins = snapshot.getLong("coins") ?: 0L,
-                            vipLevel = (snapshot.getLong("vipLevel") ?: 0L)
-                                .toInt()
-                                .coerceIn(0, 12),
-                            uid = snapshot.getString("uid") ?: uid,
-                            country = snapshot.getString("country") ?: "",
-                            photoUrl = snapshot.getString("photoUrl")
-                                ?: snapshot.getString("avatarUrl")
-                                ?: currentUser?.photoUrl?.toString().orEmpty()
-                        )
-                    }
-                }
-        }
-
-        onDispose {
-            registration?.remove()
-        }
-    }
-
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = ProfileBackground
-    ) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 18.dp,
-                top = 18.dp,
-                end = 18.dp,
-                bottom = 24.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            item {
-                ProfileTopBar(onNavigate)
-            }
-
-            item {
-                ProfileIdentity(
-                    name = userData.name,
-                    uid = userData.uid,
-                    vipLevel = userData.vipLevel,
-                    country = userData.country,
-                    photoUrl = userData.photoUrl,
-                    onEditPhoto = { photoPicker.launch("image/*") }
-                )
-            }
-
-            if (photoUploading || photoMessage.isNotBlank()) {
-                item {
-                    Text(
-                        text = if (photoUploading) "Uploading profile photo…" else photoMessage,
-                        color = if (photoMessage.contains("Could not")) Color(0xFFFF8B9C) else ProfileGold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp)
-                    )
-                }
-            }
-
-            item {
-                WalletPanels(
-                    coins = userData.coins,
-                    onNavigate = onNavigate
-                )
-            }
-
-            item {
-                SocialStats(onNavigate)
-            }
-
-            item {
-                FeatureGrid(
-                    onNavigate = onNavigate,
-                    onOpenVip = onOpenVip,
-                    onOpenHost = onOpenHost
-                )
-            }
-
-            item {
-                LogoutButton(onLogout)
-            }
-        }
-    }
+    next();
 }
 
-@Composable
-private fun ProfileTopBar(onNavigate: (String) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            "K.K LIVE",
-            color = ProfileGold,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.ExtraBold
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SmallPill("⚙ Settings") {
-                onNavigate("Settings")
-            }
-
-            SmallPill("⋯ More") {
-                onNavigate("More")
-            }
-        }
+function adminOnly(req, res, next) {
+    if (!ADMIN_UID || req.user.uid !== ADMIN_UID) {
+        return sendError(res, 403, "Admin access denied.");
     }
+
+    next();
 }
 
-@Composable
-private fun ProfileIdentity(
-    name: String,
-    uid: String,
-    vipLevel: Int,
-    country: String,
-    photoUrl: String,
-    onEditPhoto: () -> Unit
-) {
-    val frameColors = vipFrameColors(vipLevel)
-    val transition = rememberInfiniteTransition(label = "profile frame")
-    val frameGlow by transition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1500),
-            repeatMode = RepeatMode.Reverse
+// =====================================
+// IMAGEKIT SCREENSHOT UPLOAD
+// =====================================
+
+// =====================================
+// IMAGEKIT PROFILE PHOTO UPLOAD
+// =====================================
+
+app.post(
+    "/upload/profile-photo",
+    authenticateUser,
+    async (req, res) => {
+        try {
+            if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+                return sendError(res, 500, "Cloudinary environment variables are missing.");
+            }
+
+            if (!/^[a-zA-Z0-9_-]+$/.test(CLOUDINARY_CLOUD_NAME)) {
+                return sendError(res, 500, "Cloudinary cloud name is invalid.");
+            }
+
+            const { file, mimeType } = req.body || {};
+            if (!file || !mimeType) {
+                return sendError(res, 400, "Image file and image type are required.");
+            }
+
+            const extensionByMime = {
+                "image/jpeg": "jpg",
+                "image/png": "png",
+                "image/webp": "webp"
+            };
+            const extension = extensionByMime[mimeType];
+            if (!extension) {
+                return sendError(res, 400, "Only JPG, PNG and WEBP images are allowed.");
+            }
+
+            const base64Data = String(file).replace(
+                /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
+                ""
+            );
+            const imageBuffer = Buffer.from(base64Data, "base64");
+            if (imageBuffer.length === 0 || imageBuffer.length > 3 * 1024 * 1024) {
+                return sendError(res, 400, "Image must be smaller than 3 MB.");
+            }
+
+            const safeFileName = `profile_${req.user.uid}_${Date.now()}.${extension}`;
+            const formData = new FormData();
+            formData.append(
+                "file",
+                new Blob([imageBuffer], { type: mimeType }),
+                safeFileName
+            );
+            formData.append("folder", "KKLive/ProfilePhotos");
+            formData.append("public_id", safeFileName.replace(/\.[^.]+$/, ""));
+
+            const credentials = Buffer.from(
+                `${CLOUDINARY_API_KEY}:${CLOUDINARY_API_SECRET}`
+            ).toString("base64");
+            const response = await fetch(
+                `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`,
+                {
+                    method: "POST",
+                    headers: { Authorization: `Basic ${credentials}` },
+                    body: formData
+                }
+            );
+
+            const responseText = await response.text();
+            let data;
+            try {
+                data = JSON.parse(responseText);
+            } catch {
+                return sendError(res, 502, "Cloudinary returned an unreadable response.");
+            }
+
+            if (!response.ok) {
+                const message = data.error?.message || "Cloudinary upload failed.";
+                console.error("Cloudinary profile upload failed:", response.status, message);
+                return sendError(res, 502, message);
+            }
+            if (!data.secure_url) {
+                return sendError(res, 502, "Cloudinary did not return a photo URL.");
+            }
+
+            return res.json({
+                success: true,
+                message: "Profile photo uploaded successfully.",
+                url: data.secure_url,
+                publicId: data.public_id || null
+            });
+        } catch (error) {
+            console.error("Cloudinary profile photo upload error:", error);
+            return sendError(res, 500, "Profile photo upload failed.");
+        }
+    }
+);
+app.post(
+    "/upload/recharge-screenshot",
+    authenticateUser,
+    async (req, res) => {
+        try {
+            if (
+                !IMAGEKIT_PUBLIC_KEY ||
+                !IMAGEKIT_PRIVATE_KEY ||
+                !IMAGEKIT_URL_ENDPOINT
+            ) {
+                return sendError(res, 500, "ImageKit environment variables are missing.");
+            }
+
+            const { file, fileName, mimeType } = req.body || {};
+
+            if (!file || !fileName || !mimeType) {
+                return sendError(res, 400, "Image file, file name and image type are required.");
+            }
+
+            if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+                return sendError(res, 400, "Only JPG, PNG and WEBP images are allowed.");
+            }
+
+            const base64Data = file.replace(
+                /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
+                ""
+            );
+
+            const imageBuffer = Buffer.from(base64Data, "base64");
+
+            if (
+                imageBuffer.length === 0 ||
+                imageBuffer.length > 3 * 1024 * 1024
+            ) {
+                return sendError(res, 400, "Image must be smaller than 3 MB.");
+            }
+
+            const formData = new FormData();
+
+            formData.append(
+                "file",
+                new Blob([imageBuffer], { type: mimeType }),
+                fileName
+            );
+
+            formData.append("fileName", `KKLive_${Date.now()}_${fileName}`);
+            formData.append("folder", "/KKLive/RechargeScreenshots");
+
+            const credentials = Buffer.from(
+                `${IMAGEKIT_PRIVATE_KEY}:`
+            ).toString("base64");
+
+            const response = await fetch(
+                "https://upload.imagekit.io/api/v1/files/upload",
+                {
+                    method: "POST",
+                    headers: {
+                        Authorization: `Basic ${credentials}`
+                    },
+                    body: formData
+                }
+            );
+
+            const responseText = await response.text();
+            let data;
+
+            try {
+                data = JSON.parse(responseText);
+            } catch {
+                return sendError(res, 502, "ImageKit returned an invalid response.");
+            }
+
+            if (!response.ok) {
+                return sendError(
+                    res,
+                    502,
+                    data.message || data.help || "ImageKit upload failed."
+                );
+            }
+
+            if (!data.url) {
+                return sendError(res, 502, "Image URL was not returned.");
+            }
+
+            return res.json({
+                success: true,
+                message: "Screenshot uploaded successfully.",
+                url: data.url,
+                fileId: data.fileId || null
+            });
+        } catch (error) {
+            console.error("Screenshot upload error:", error);
+            return sendError(res, 500, "Screenshot upload failed.");
+        }
+    }
+);
+
+// =====================================
+// SERVER HEALTH CHECK
+// =====================================
+
+app.get("/", (req, res) => {
+    res.json({
+        success: true,
+        message: "KK Live server is running.",
+        firebaseReady,
+        livekitConfigured: Boolean(
+            LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET
         ),
-        label = "gold frame glow"
-    )
+        imagekitConfigured: Boolean(IMAGEKIT_PUBLIC_KEY && IMAGEKIT_PRIVATE_KEY && IMAGEKIT_URL_ENDPOINT),
+        cloudinaryConfigured: Boolean(CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET)
+    });
+});
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(
-                        Color(0xFF4A3011),
-                        Color(0xFF17120B)
-                    )
-                )
-            )
-            .padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(88.dp)
-                .clickable(onClick = onEditPhoto)
-                .border(
-                    width = 4.dp,
-                    brush = Brush.linearGradient(frameColors.map { it.copy(alpha = frameGlow) }),
-                    shape = CircleShape
-                )
-                .padding(5.dp)
-                .border(
-                    width = 2.dp,
-                    color = Color.White.copy(alpha = 0.75f),
-                    shape = CircleShape
-                )
-                .padding(3.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF251532)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (photoUrl.isNotBlank()) {
-                AsyncImage(
-                    model = photoUrl,
-                    contentDescription = "Profile photo",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().clip(CircleShape)
-                )
-            } else {
-                Text(
-                    text = name.trim().firstOrNull()?.uppercase() ?: "K",
-                    color = ProfileGold,
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+// =====================================
+// GET GIFTS
+// =====================================
+
+app.get("/gifts", (req, res) => {
+    res.json({ success: true, gifts: GIFTS });
+});
+
+// =====================================
+// LIVEKIT TOKEN
+// =====================================
+
+app.get("/token", async (req, res) => {
+    try {
+        if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+            return sendError(res, 500, "LiveKit is not configured.");
+        }
+
+        const { room, identity } = req.query;
+
+        if (!validText(room, 100) || !validText(identity, 150)) {
+            return sendError(res, 400, "room and identity are required.");
+        }
+
+        const token = new AccessToken(
+            LIVEKIT_API_KEY,
+            LIVEKIT_API_SECRET,
+            {
+                identity: identity.trim(),
+                ttl: "6h"
+            }
+        );
+
+        token.addGrant({
+            roomJoin: true,
+            room: room.trim(),
+            canPublish: true,
+            canSubscribe: true,
+            canPublishData: true
+        });
+
+        const jwt = await token.toJwt();
+
+        res.json({
+            success: true,
+            token: jwt,
+            url: LIVEKIT_URL,
+            room: room.trim(),
+            identity: identity.trim()
+        });
+    } catch (error) {
+        console.error("LiveKit token error:", error);
+        return sendError(res, 500, "Unable to create LiveKit token.");
+    }
+});
+
+// =====================================
+// VIP PLANS
+// =====================================
+
+app.get(
+    "/vip/plans",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+
+            const [userDoc, walletDoc] = await Promise.all([
+                db.collection("users").doc(uid).get(),
+                db.collection("wallets").doc(uid).get()
+            ]);
+
+            const userData = userDoc.exists ? userDoc.data() : {};
+            const walletData = walletDoc.exists ? walletDoc.data() : {};
+
+            res.json({
+                success: true,
+                plans: Object.values(VIP_PLANS),
+                vipLevel: Math.max(
+                    Number(userData.vipLevel || 0),
+                    Number(walletData.vipLevel || 0)
+                ),
+                vipLifetime: Boolean(
+                    userData.vipLifetime || walletData.vipLifetime
+                ),
+                coins: Number(walletData.coins ?? userData.coins ?? 0)
+            });
+        } catch (error) {
+            console.error("VIP plans error:", error);
+            return sendError(res, 500, "Unable to load VIP plans.");
+        }
+    }
+);
+
+// =====================================
+// VIP PURCHASE
+// =====================================
+
+app.post(
+    "/vip/purchase",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+            const level = Number(req.body?.level);
+
+            if (!Number.isInteger(level) || !VIP_PLANS[level]) {
+                return sendError(res, 400, "Invalid VIP level.");
             }
 
-            if (vipLevel > 0) {
-                Text(
-                    text = "VIP $vipLevel",
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            Brush.horizontalGradient(frameColors)
+            const plan = VIP_PLANS[level];
+            const userRef = db.collection("users").doc(uid);
+            const walletRef = db.collection("wallets").doc(uid);
+            const logRef = db.collection("admin_logs").doc();
+
+            let updatedCoins = 0;
+
+            await db.runTransaction(async transaction => {
+                const [userDoc, walletDoc] = await Promise.all([
+                    transaction.get(userRef),
+                    transaction.get(walletRef)
+                ]);
+
+                const user = userDoc.exists ? userDoc.data() : {};
+                const wallet = walletDoc.exists ? walletDoc.data() : {};
+
+                const currentVip = Math.max(
+                    Number(user.vipLevel || 0),
+                    Number(wallet.vipLevel || 0)
+                );
+
+                if (level <= currentVip) {
+                    throw new Error("VIP_ALREADY_OWNED");
+                }
+
+                const coins = Number(wallet.coins ?? user.coins ?? 0);
+
+                if (!Number.isSafeInteger(coins) || coins < 0) {
+                    throw new Error("INVALID_WALLET_BALANCE");
+                }
+
+                if (coins < plan.price) {
+                    throw new Error("INSUFFICIENT_COINS");
+                }
+
+                updatedCoins = coins - plan.price;
+
+                const vipData = {
+                    vipLevel: plan.level,
+                    vipName: plan.name,
+                    vipLifetime: true,
+                    vipPurchasePrice: plan.price,
+                    vipPurchasedAt: dateValue(),
+                    updatedAt: dateValue()
+                };
+
+                transaction.set(
+                    walletRef,
+                    { coins: updatedCoins, ...vipData },
+                    { merge: true }
+                );
+
+                transaction.set(
+                    userRef,
+                    { coins: updatedCoins, ...vipData },
+                    { merge: true }
+                );
+
+                transaction.set(logRef, {
+                    type: "vip_purchase",
+                    uid,
+                    vipLevel: plan.level,
+                    vipName: plan.name,
+                    coinsSpent: plan.price,
+                    createdAt: dateValue()
+                });
+            });
+
+            return res.json({
+                success: true,
+                message: `${plan.name} purchased successfully.`,
+                vipLevel: plan.level,
+                vipName: plan.name,
+                vipLifetime: true,
+                coinsSpent: plan.price,
+                coins: updatedCoins
+            });
+        } catch (error) {
+            console.error("VIP purchase error:", error);
+
+            if (error.message === "VIP_ALREADY_OWNED") {
+                return sendError(res, 400, "You already own this VIP level or a higher level.");
+            }
+
+            if (error.message === "INSUFFICIENT_COINS") {
+                return sendError(res, 400, "Not enough coins.");
+            }
+
+            if (error.message === "INVALID_WALLET_BALANCE") {
+                return sendError(res, 400, "Your wallet balance is invalid.");
+            }
+
+            return sendError(res, 500, "Unable to purchase VIP.");
+        }
+    }
+);
+
+// =====================================
+// GET WALLET
+// =====================================
+
+app.get(
+    "/wallet",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+
+            const [userDoc, walletDoc] = await Promise.all([
+                db.collection("users").doc(uid).get(),
+                db.collection("wallets").doc(uid).get()
+            ]);
+
+            const user = userDoc.exists ? userDoc.data() : {};
+            const wallet = walletDoc.exists ? walletDoc.data() : {};
+
+            res.json({
+                success: true,
+                coins: Number(wallet.coins ?? user.coins ?? 0),
+                diamonds: Number(wallet.diamonds ?? user.diamonds ?? 0),
+                giftCoinsReceived: Number(
+                    wallet.giftCoinsReceived ?? user.giftCoinsReceived ?? 0
+                ),
+                vipLevel: Math.max(
+                    Number(user.vipLevel || 0),
+                    Number(wallet.vipLevel || 0)
+                )
+            });
+        } catch (error) {
+            console.error("Wallet error:", error);
+            return sendError(res, 500, "Unable to load wallet.");
+        }
+    }
+);
+
+// =====================================
+// SEND GIFT
+// =====================================
+
+app.post(
+    "/gift",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const senderUid = req.user.uid;
+            const { hostUid, sessionId, giftId, quantity = 1 } = req.body || {};
+
+            if (
+                !validUid(hostUid) ||
+                !validText(giftId, 50) ||
+                !Number.isInteger(quantity) ||
+                quantity < 1 ||
+                quantity > 100
+            ) {
+                return sendError(res, 400, "Invalid gift details.");
+            }
+
+            const gift = GIFTS.find(item => item.id === giftId);
+
+            if (!gift) {
+                return sendError(res, 404, "Gift not found.");
+            }
+
+            if (senderUid === hostUid) {
+                return sendError(res, 400, "You cannot send gifts to yourself.");
+            }
+
+            const totalCoins = gift.price * quantity;
+
+            const senderWallet = db.collection("wallets").doc(senderUid);
+            const hostWallet = db.collection("wallets").doc(hostUid);
+            const giftLog = db.collection("admin_logs").doc();
+
+            await db.runTransaction(async transaction => {
+                const [senderDoc, hostDoc] = await Promise.all([
+                    transaction.get(senderWallet),
+                    transaction.get(hostWallet)
+                ]);
+
+                const sender = senderDoc.exists ? senderDoc.data() : {};
+                const host = hostDoc.exists ? hostDoc.data() : {};
+
+                const currentCoins = Number(sender.coins || 0);
+
+                if (currentCoins < totalCoins) {
+                    throw new Error("INSUFFICIENT_COINS");
+                }
+
+                const earnedDiamonds = Math.floor(totalCoins * 0.30);
+
+                transaction.set(
+                    senderWallet,
+                    {
+                        coins: currentCoins - totalCoins,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
+
+                transaction.set(
+                    hostWallet,
+                    {
+                        giftCoinsReceived:
+                            Number(host.giftCoinsReceived || 0) + totalCoins,
+                        diamonds:
+                            Number(host.diamonds || 0) + earnedDiamonds,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
+
+                transaction.set(giftLog, {
+                    type: "gift",
+                    senderUid,
+                    hostUid,
+                    giftId,
+                    giftName: gift.name,
+                    giftEmoji: gift.emoji,
+                    quantity,
+                    coins: totalCoins,
+                    diamonds: earnedDiamonds,
+                    sessionId: sessionId || null,
+                    createdAt: dateValue()
+                });
+            });
+
+            res.json({
+                success: true,
+                message: "Gift sent successfully.",
+                coinsSpent: totalCoins,
+                diamondsEarned: Math.floor(totalCoins * 0.30)
+            });
+        } catch (error) {
+            console.error("Gift error:", error);
+
+            if (error.message === "INSUFFICIENT_COINS") {
+                return sendError(res, 400, "Insufficient coins.");
+            }
+
+            return sendError(res, 500, "Unable to send gift.");
+        }
+    }
+);
+
+// =====================================
+// RECHARGE REQUEST
+// =====================================
+
+app.post(
+    "/recharge/request",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+
+            const {
+                amount,
+                paymentMethod,
+                transactionReference,
+                screenshotUrl
+            } = req.body || {};
+
+            const coins = RECHARGE_PACKAGES[Number(amount)];
+
+            if (!coins) {
+                return sendError(res, 400, "Invalid recharge package.");
+            }
+
+            if (!validText(paymentMethod, 50)) {
+                return sendError(res, 400, "Payment method is required.");
+            }
+
+            if (!validText(transactionReference, 150)) {
+                return sendError(res, 400, "Transaction reference is required.");
+            }
+
+            if (
+                !validText(screenshotUrl, 1000) ||
+                !screenshotUrl.startsWith(
+                    IMAGEKIT_URL_ENDPOINT || "https://ik.imagekit.io/"
+                )
+            ) {
+                return sendError(res, 400, "Valid ImageKit screenshot URL is required.");
+            }
+
+            const requestRef = await db.collection("recharge_requests").add({
+                uid,
+                amount: Number(amount),
+                coins,
+                paymentMethod: paymentMethod.trim(),
+                transactionReference: transactionReference.trim(),
+                screenshotUrl,
+                status: "pending",
+                createdAt: dateValue()
+            });
+
+            res.json({
+                success: true,
+                message: "Recharge request submitted. Waiting for admin approval.",
+                requestId: requestRef.id,
+                coins
+            });
+        } catch (error) {
+            console.error("Recharge request error:", error);
+            return sendError(res, 500, "Unable to submit recharge request.");
+        }
+    }
+);
+
+// =====================================
+// MY RECHARGE REQUESTS
+// =====================================
+
+app.get(
+    "/recharge/my-requests",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("recharge_requests")
+                .where("uid", "==", req.user.uid)
+                .limit(50)
+                .get();
+
+            res.json({
+                success: true,
+                requests: snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }))
+            });
+        } catch (error) {
+            console.error("My recharge requests error:", error);
+            return sendError(res, 500, "Unable to load recharge requests.");
+        }
+    }
+);
+
+// =====================================
+// WITHDRAWAL REQUEST
+// =====================================
+
+app.post(
+    "/withdrawal/request",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+
+            const {
+                withdrawalMethod,
+                accountTitle,
+                accountNumber,
+                bankName
+            } = req.body || {};
+
+            if (
+                !validText(withdrawalMethod, 50) ||
+                !validText(accountTitle, 100) ||
+                !validText(accountNumber, 100)
+            ) {
+                return sendError(res, 400, "Complete withdrawal details are required.");
+            }
+
+            const walletRef = db.collection("wallets").doc(uid);
+            const walletDoc = await walletRef.get();
+            const wallet = walletDoc.exists ? walletDoc.data() : {};
+
+            if (Number(wallet.giftCoinsReceived || 0) < WITHDRAWAL_GIFT_COINS) {
+                return sendError(
+                    res,
+                    400,
+                    "You need 200,000 gift coins to unlock withdrawal."
+                );
+            }
+
+            if (Number(wallet.diamonds || 0) < WITHDRAWAL_DIAMONDS) {
+                return sendError(
+                    res,
+                    400,
+                    "You need at least 60,000 diamonds to withdraw."
+                );
+            }
+
+            const requestRef = await db.collection("withdrawal_requests").add({
+                uid,
+                withdrawalMethod: withdrawalMethod.trim(),
+                accountTitle: accountTitle.trim(),
+                accountNumber: accountNumber.trim(),
+                bankName: typeof bankName === "string" ? bankName.trim() : "",
+                diamonds: WITHDRAWAL_DIAMONDS,
+                amount: WITHDRAWAL_AMOUNT,
+                status: "pending",
+                createdAt: dateValue()
+            });
+
+            res.json({
+                success: true,
+                message: "Withdrawal request submitted.",
+                requestId: requestRef.id
+            });
+        } catch (error) {
+            console.error("Withdrawal request error:", error);
+            return sendError(res, 500, "Unable to submit withdrawal request.");
+        }
+    }
+);
+
+// =====================================
+// MY WITHDRAWAL REQUESTS
+// =====================================
+
+app.get(
+    "/withdrawal/my-requests",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("withdrawal_requests")
+                .where("uid", "==", req.user.uid)
+                .limit(50)
+                .get();
+
+            res.json({
+                success: true,
+                requests: snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }))
+            });
+        } catch (error) {
+            console.error("My withdrawal requests error:", error);
+            return sendError(res, 500, "Unable to load withdrawal requests.");
+        }
+    }
+);
+
+// // =====================================
+// ADMIN SUMMARY
+// =====================================
+
+app.get(
+    "/admin/summary",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const [
+                usersSnapshot,
+                walletsSnapshot,
+                rechargeSnapshot,
+                withdrawalSnapshot,
+                sessionsSnapshot
+            ] = await Promise.all([
+                db.collection("users").get(),
+                db.collection("wallets").get(),
+                db.collection("recharge_requests").get(),
+                db.collection("withdrawal_requests").get(),
+                db.collection("live_sessions").get()
+            ]);
+
+            let totalCoins = 0;
+            let totalDiamonds = 0;
+            let totalGiftCoinsReceived = 0;
+
+            walletsSnapshot.docs.forEach(doc => {
+                const wallet = doc.data();
+
+                totalCoins += Number(wallet.coins || 0);
+                totalDiamonds += Number(wallet.diamonds || 0);
+                totalGiftCoinsReceived += Number(
+                    wallet.giftCoinsReceived || 0
+                );
+            });
+
+            res.json({
+                success: true,
+                totalUsers: usersSnapshot.size,
+                totalCoins,
+                totalDiamonds,
+                totalGiftCoinsReceived,
+                totalRechargeRequests: rechargeSnapshot.size,
+                totalWithdrawalRequests: withdrawalSnapshot.size,
+                totalLiveSessions: sessionsSnapshot.size
+            });
+
+        } catch (error) {
+            console.error("Admin summary error:", error);
+            return sendError(res, 500, "Unable to load admin summary.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN USERS
+// =====================================
+
+app.get(
+    "/admin/users",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const usersSnapshot = await db
+                .collection("users")
+                .limit(200)
+                .get();
+
+            const users = await Promise.all(
+                usersSnapshot.docs.map(async doc => {
+                    const walletDoc = await db
+                        .collection("wallets")
+                        .doc(doc.id)
+                        .get();
+
+                    const user = doc.data();
+                    const wallet = walletDoc.exists
+                        ? walletDoc.data()
+                        : {};
+
+                    return {
+                        uid: doc.id,
+                        ...user,
+                        coins: Number(
+                            wallet.coins ?? user.coins ?? 0
+                        ),
+                        diamonds: Number(
+                            wallet.diamonds ?? user.diamonds ?? 0
+                        ),
+                        giftCoinsReceived: Number(
+                            wallet.giftCoinsReceived ??
+                            user.giftCoinsReceived ??
+                            0
                         )
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                    color = Color.White,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Black
-                )
-            }
+                    };
+                })
+            );
+
+            res.json({
+                success: true,
+                users
+            });
+
+        } catch (error) {
+            console.error("Admin users error:", error);
+            return sendError(res, 500, "Unable to load users.");
         }
+    }
+);
 
-        Spacer(Modifier.width(14.dp))
+// =====================================
+// ADMIN ADD COINS
+// =====================================
 
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically
+app.post(
+    "/admin/users/:uid/coins",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const uid = req.params.uid;
+
+            // Supports both "coins" and "amount"
+            const coinsToAdd = Number(
+                req.body?.coins ?? req.body?.amount
+            );
+
+            if (
+                !validUid(uid) ||
+                !Number.isSafeInteger(coinsToAdd) ||
+                coinsToAdd <= 0
             ) {
-                Text(
-                    text = name,
-                    color = Color.White,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                return sendError(
+                    res,
+                    400,
+                    "Invalid user or coin amount."
+                );
+            }
 
-                Spacer(Modifier.width(6.dp))
+            const userRef = db.collection("users").doc(uid);
+            const walletRef = db.collection("wallets").doc(uid);
 
-                if (vipLevel > 0) {
-                    Text(
-                        text = "VIP $vipLevel",
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                Brush.horizontalGradient(frameColors)
-                            )
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                        color = Color.White,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+            let updatedCoins = 0;
+
+            await db.runTransaction(async transaction => {
+                const [userDoc, walletDoc] = await Promise.all([
+                    transaction.get(userRef),
+                    transaction.get(walletRef)
+                ]);
+
+                const user = userDoc.exists ? userDoc.data() : {};
+                const wallet = walletDoc.exists ? walletDoc.data() : {};
+
+                const currentCoins = Number(
+                    wallet.coins ?? user.coins ?? 0
+                );
+
+                if (
+                    !Number.isSafeInteger(currentCoins) ||
+                    currentCoins < 0 ||
+                    currentCoins + coinsToAdd > Number.MAX_SAFE_INTEGER
+                ) {
+                    throw new Error("INVALID_WALLET_BALANCE");
                 }
-            }
 
-            Text(
-                text = "ID: ${if (uid.isNotBlank()) uid.takeLast(8) else "Not available"}",
-                color = ProfileMuted,
-                fontSize = 11.sp
-            )
+                updatedCoins = currentCoins + coinsToAdd;
 
-            if (country.isNotBlank()) {
-                Text(
-                    text = "🌍 $country",
-                    color = ProfileMuted,
-                    fontSize = 11.sp
-                )
-            }
+                transaction.set(
+                    walletRef,
+                    {
+                        coins: updatedCoins,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
 
-            Text(
-                text = if (vipLevel > 0) {
-                    "✨ VIP Member"
-                } else {
-                    "✨ Live your moment"
-                },
-                color = ProfileGold,
-                fontSize = 11.sp
-            )
-        }
+                transaction.set(
+                    userRef,
+                    {
+                        coins: updatedCoins,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
 
-        Text(
-            "✎",
-            color = Color.White,
-            fontSize = 20.sp,
-            modifier = Modifier
-                .clickable(onClick = onEditPhoto)
-                .padding(4.dp)
-        )
-    }
-}
-
-private fun vipFrameColors(level: Int): List<Color> {
-    return when (level) {
-        1 -> listOf(Color(0xFFB7C5D3), Color(0xFF65758B))
-        2 -> listOf(Color(0xFF56D6C9), Color(0xFF168C91))
-        3 -> listOf(Color(0xFF62A9FF), Color(0xFF3156C9))
-        4 -> listOf(Color(0xFFB58AFF), Color(0xFF7038C8))
-        5 -> listOf(Color(0xFFFF8BCB), Color(0xFFD52D91))
-        6 -> listOf(Color(0xFFFFA45E), Color(0xFFD65324))
-        7 -> listOf(Color(0xFFFFE27A), Color(0xFFB77A19))
-        8 -> listOf(Color(0xFFFFD36A), Color(0xFFFF7B35))
-        9 -> listOf(Color(0xFF70F0FF), Color(0xFF2676D8))
-        10 -> listOf(Color(0xFFFF7D91), Color(0xFF9B235E))
-        11 -> listOf(Color(0xFFE2C0FF), Color(0xFF8747D6))
-        12 -> listOf(Color(0xFFFFF2B0), Color(0xFFFF9E2C), Color(0xFFE94D8A))
-        else -> listOf(Color(0xFFFFD36A), Color(0xFF9E6415))
-    }
-}
-
-@Composable
-private fun WalletPanels(
-    coins: Long,
-    onNavigate: (String) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        WalletCard(
-            modifier = Modifier.weight(1f),
-            icon = Icons.Filled.Paid,
-            title = "Xcoins",
-            amount = NumberFormat.getNumberInstance(Locale.US).format(coins),
-            action = "Recharge  ›"
-        ) {
-            onNavigate("Xcoins")
-        }
-
-        WalletCard(
-            modifier = Modifier.weight(1f),
-            icon = Icons.Filled.Star,
-            title = "Diamonds",
-            amount = "0",
-            action = "Get more  ›"
-        ) {
-            onNavigate("Diamonds")
-        }
-    }
-}
-
-@Composable
-private fun WalletCard(
-    modifier: Modifier = Modifier,
-    icon: ImageVector,
-    title: String,
-    amount: String,
-    action: String,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF2D200D), ProfilePanel, Color(0xFF120F0A))
-                )
-            )
-            .border(1.dp, ProfileGold.copy(alpha = 0.24f), RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, contentDescription = title, tint = ProfileGold, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(title, color = ProfileMuted, fontSize = 13.sp)
-        }
-
-        Text(
-            amount,
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            action,
-            color = ProfileGold,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-    }
-}
-
-@Composable
-private fun SocialStats(onNavigate: (String) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(ProfilePanel)
-            .border(1.dp, ProfileGold.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
-            .padding(vertical = 15.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly
-    ) {
-        StatItem("Following", "0") {
-            onNavigate("Following")
-        }
-
-        StatItem("Followers", "0") {
-            onNavigate("Followers")
-        }
-
-        StatItem("Visitors", "0") {
-            onNavigate("Visitors")
-        }
-
-        StatItem("Gift Gallery", "0") {
-            onNavigate("Gift Gallery")
-        }
-    }
-}
-
-@Composable
-private fun StatItem(
-    label: String,
-    value: String,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 3.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Text(
-            value,
-            color = Color.White,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            label,
-            color = ProfileMuted,
-            fontSize = 9.sp,
-            textAlign = TextAlign.Center
-        )
-    }
-}
-
-private data class Feature(
-    val icon: ImageVector,
-    val title: String,
-    val subtitle: String
-)
-
-@Composable
-private fun FeatureGrid(
-    onNavigate: (String) -> Unit,
-    onOpenVip: () -> Unit,
-    onOpenHost: () -> Unit
-) {
-    val features = listOf(
-        Feature(Icons.Filled.Star, "VIP Center", "Exclusive privileges"),
-        Feature(Icons.Filled.Mic, "Host Center", "Go live and earn"),
-        Feature(Icons.Filled.Favorite, "Relationship", "Your special bond"),
-        Feature(Icons.Filled.Store, "Store", "Dress up your style"),
-        Feature(Icons.Filled.Backpack, "Backpack", "Items and gifts"),
-        Feature(Icons.Filled.SportsEsports, "Game Center", "Play with friends"),
-        Feature(Icons.Filled.Casino, "LUDO", "Roll and win"),
-        Feature(Icons.Filled.Star, "Weekly Star", "Your weekly rank"),
-        Feature(Icons.Filled.Home, "My Room", "Decorate your room"),
-        Feature(Icons.Filled.Badge, "My K.K Card", "Share your profile")
-    )
-
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            "FEATURES",
-            color = ProfileMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        features.chunked(2).forEach { rowFeatures ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                rowFeatures.forEach { feature ->
-                    FeatureCard(
-                        feature = feature,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        when (feature.title) {
-                            "VIP Center" -> onOpenVip()
-                            "Host Center" -> onOpenHost()
-                            else -> onNavigate(feature.title)
-                        }
+                transaction.set(
+                    db.collection("admin_logs").doc(),
+                    {
+                        type: "admin_add_coins",
+                        uid,
+                        coinsAdded: coinsToAdd,
+                        adminUid: req.user.uid,
+                        createdAt: dateValue()
                     }
+                );
+            });
+
+            res.json({
+                success: true,
+                message: "Coins added successfully.",
+                coinsAdded: coinsToAdd,
+                totalCoins: updatedCoins
+            });
+
+        } catch (error) {
+            console.error("Admin add coins error:", error);
+
+            if (error.message === "INVALID_WALLET_BALANCE") {
+                return sendError(res, 400, "Invalid wallet balance.");
+            }
+
+            return sendError(res, 500, "Unable to add coins.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN RECHARGES
+// =====================================
+
+app.get(
+    "/admin/recharges",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("recharge_requests")
+                .limit(200)
+                .get();
+
+            const requests = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+
+            res.json({
+                success: true,
+                requests
+            });
+
+        } catch (error) {
+            console.error("Admin recharges error:", error);
+            return sendError(res, 500, "Unable to load recharge requests.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN RECHARGE DECISION
+// =====================================
+
+app.post(
+    "/admin/recharges/:id/decision",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const requestId = req.params.id;
+            const decision = req.body?.decision;
+
+            if (!["approve", "reject"].includes(decision)) {
+                return sendError(
+                    res,
+                    400,
+                    "Decision must be approve or reject."
+                );
+            }
+
+            const requestRef = db
+                .collection("recharge_requests")
+                .doc(requestId);
+
+            await db.runTransaction(async transaction => {
+                const requestDoc = await transaction.get(requestRef);
+
+                if (!requestDoc.exists) {
+                    throw new Error("REQUEST_NOT_FOUND");
                 }
 
-                if (rowFeatures.size == 1) {
-                    Spacer(Modifier.weight(1f))
+                const request = requestDoc.data();
+
+                if (request.status !== "pending") {
+                    throw new Error("REQUEST_ALREADY_PROCESSED");
+                }
+
+                let walletRef;
+                let userRef;
+                let wallet = {};
+                let user = {};
+
+                if (decision === "approve") {
+                    if (!validUid(request.uid)) {
+                        throw new Error("INVALID_REQUEST_UID");
+                    }
+
+                    walletRef = db.collection("wallets").doc(request.uid);
+                    userRef = db.collection("users").doc(request.uid);
+
+                    const [walletDoc, userDoc] = await Promise.all([
+                        transaction.get(walletRef),
+                        transaction.get(userRef)
+                    ]);
+
+                    wallet = walletDoc.exists ? walletDoc.data() : {};
+                    user = userDoc.exists ? userDoc.data() : {};
+
+                    const currentCoins = Number(
+                        wallet.coins ?? user.coins ?? 0
+                    );
+
+                    const coins = Number(request.coins);
+
+                    if (
+                        !Number.isSafeInteger(currentCoins) ||
+                        currentCoins < 0 ||
+                        !Number.isSafeInteger(coins) ||
+                        coins <= 0 ||
+                        currentCoins + coins > Number.MAX_SAFE_INTEGER
+                    ) {
+                        throw new Error("INVALID_RECHARGE_AMOUNT");
+                    }
+
+                    const newBalance = currentCoins + coins;
+
+                    transaction.set(
+                        walletRef,
+                        {
+                            coins: newBalance,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.set(
+                        userRef,
+                        {
+                            coins: newBalance,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+                }
+
+                transaction.update(requestRef, {
+                    status: decision === "approve" ? "approved" : "rejected",
+                    reviewedAt: dateValue(),
+                    reviewedBy: req.user.uid
+                });
+            });
+
+            res.json({
+                success: true,
+                message: `Recharge ${decision}d successfully.`
+            });
+
+        } catch (error) {
+            console.error("Recharge decision error:", error);
+
+            if (error.message === "REQUEST_NOT_FOUND") {
+                return sendError(res, 404, "Recharge request not found.");
+            }
+
+            if (error.message === "REQUEST_ALREADY_PROCESSED") {
+                return sendError(res, 400, "This request has already been processed.");
+            }
+
+            if (error.message === "INVALID_REQUEST_UID") {
+                return sendError(res, 400, "Invalid recharge user.");
+            }
+
+            if (error.message === "INVALID_RECHARGE_AMOUNT") {
+                return sendError(res, 400, "Invalid recharge amount or wallet balance.");
+            }
+
+            return sendError(res, 500, "Unable to process recharge request.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN WITHDRAWALS
+// =====================================
+
+app.get(
+    "/admin/withdrawals",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("withdrawal_requests")
+                .limit(200)
+                .get();
+
+            res.json({
+                success: true,
+                requests: snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }))
+            });
+
+        } catch (error) {
+            console.error("Admin withdrawals error:", error);
+            return sendError(res, 500, "Unable to load withdrawal requests.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN WITHDRAWAL DECISION
+// =====================================
+
+app.post(
+    "/admin/withdrawals/:id/decision",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const requestId = req.params.id;
+            const decision = req.body?.decision;
+
+            if (!["approve", "reject"].includes(decision)) {
+                return sendError(
+                    res,
+                    400,
+                    "Decision must be approve or reject."
+                );
+            }
+
+            const requestRef = db
+                .collection("withdrawal_requests")
+                .doc(requestId);
+
+            await db.runTransaction(async transaction => {
+                const requestDoc = await transaction.get(requestRef);
+
+                if (!requestDoc.exists) {
+                    throw new Error("REQUEST_NOT_FOUND");
+                }
+
+                const request = requestDoc.data();
+
+                if (request.status !== "pending") {
+                    throw new Error("REQUEST_ALREADY_PROCESSED");
+                }
+
+                if (!validUid(request.uid)) {
+                    throw new Error("INVALID_REQUEST_UID");
+                }
+
+                if (decision === "approve") {
+                    const walletRef = db
+                        .collection("wallets")
+                        .doc(request.uid);
+
+                    const userRef = db
+                        .collection("users")
+                        .doc(request.uid);
+
+                    const [walletDoc, userDoc] = await Promise.all([
+                        transaction.get(walletRef),
+                        transaction.get(userRef)
+                    ]);
+
+                    const wallet = walletDoc.exists
+                        ? walletDoc.data()
+                        : {};
+
+                    const user = userDoc.exists
+                        ? userDoc.data()
+                        : {};
+
+                    const currentDiamonds = Number(
+                        wallet.diamonds ?? user.diamonds ?? 0
+                    );
+
+                    const diamondsToDeduct = Number(
+                        request.diamonds || WITHDRAWAL_DIAMONDS
+                    );
+
+                    if (
+                        !Number.isSafeInteger(currentDiamonds) ||
+                        !Number.isSafeInteger(diamondsToDeduct) ||
+                        diamondsToDeduct !== WITHDRAWAL_DIAMONDS ||
+                        currentDiamonds < diamondsToDeduct
+                    ) {
+                        throw new Error("INSUFFICIENT_DIAMONDS");
+                    }
+
+                    const newDiamonds =
+                        currentDiamonds - diamondsToDeduct;
+
+                    transaction.set(
+                        walletRef,
+                        {
+                            diamonds: newDiamonds,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.set(
+                        userRef,
+                        {
+                            diamonds: newDiamonds,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+                }
+
+                // Rejection does not deduct diamonds.
+                transaction.update(requestRef, {
+                    status: decision === "approve" ? "approved" : "rejected",
+                    reviewedAt: dateValue(),
+                    reviewedBy: req.user.uid,
+                    diamondsDeducted:
+                        decision === "approve" ? WITHDRAWAL_DIAMONDS : 0
+                });
+
+                transaction.set(
+                    db.collection("admin_logs").doc(),
+                    {
+                        type: "withdrawal_decision",
+                        requestId,
+                        uid: request.uid,
+                        decision,
+                        diamondsDeducted:
+                            decision === "approve" ? WITHDRAWAL_DIAMONDS : 0,
+                        adminUid: req.user.uid,
+                        createdAt: dateValue()
+                    }
+                );
+            });
+
+            res.json({
+                success: true,
+                message: decision === "approve"
+                    ? "Withdrawal approved. 60,000 diamonds deducted."
+                    : "Withdrawal rejected. No diamonds deducted.",
+                diamondsDeducted:
+                    decision === "approve" ? WITHDRAWAL_DIAMONDS : 0
+            });
+
+        } catch (error) {
+            console.error("Withdrawal decision error:", error);
+
+            if (error.message === "REQUEST_NOT_FOUND") {
+                return sendError(res, 404, "Withdrawal request not found.");
+            }
+
+            if (error.message === "REQUEST_ALREADY_PROCESSED") {
+                return sendError(res, 400, "This request has already been processed.");
+            }
+
+            if (error.message === "INVALID_REQUEST_UID") {
+                return sendError(res, 400, "Invalid withdrawal user.");
+            }
+
+            if (error.message === "INSUFFICIENT_DIAMONDS") {
+                return sendError(
+                    res,
+                    400,
+                    "User does not have enough diamonds for this withdrawal."
+                );
+            }
+
+            return sendError(res, 500, "Unable to process withdrawal request.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN LIVE SESSIONS
+// =====================================
+
+app.get(
+    "/admin/live-sessions",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("live_sessions")
+                .limit(200)
+                .get();
+
+            res.json({
+                success: true,
+                sessions: snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }))
+            });
+
+        } catch (error) {
+            console.error("Admin live sessions error:", error);
+            return sendError(res, 500, "Unable to load live sessions.");
+        }
+    }
+);
+
+// =====================================
+// ADMIN GIFT HISTORY
+// =====================================
+
+app.get(
+    "/admin/gifts",
+    authenticateUser,
+    requireFirebase,
+    adminOnly,
+    async (req, res) => {
+        try {
+            const snapshot = await db
+                .collection("admin_logs")
+                .where("type", "==", "gift")
+                .limit(200)
+                .get();
+
+            const gifts = snapshot.docs.map(doc => {
+                const data = doc.data();
+
+                const giftInfo = GIFTS.find(
+                    gift => gift.id === data.giftId
+                ) || {};
+
+                return {
+                    id: doc.id,
+                    giftId: data.giftId || "",
+                    giftName: data.giftName || giftInfo.name || "Gift",
+                    giftEmoji: data.giftEmoji || giftInfo.emoji || "🎁",
+                    senderUid: data.senderUid || "",
+                    hostUid: data.hostUid || "",
+                    receiverUid: data.hostUid || "",
+                    quantity: Number(data.quantity || 1),
+                    coins: Number(data.coins || 0),
+                    diamonds: Number(data.diamonds || 0),
+                    sessionId: data.sessionId || "",
+                    createdAt: data.createdAt || null
+                };
+            });
+
+            res.json({
+                success: true,
+                gifts
+            });
+
+        } catch (error) {
+            console.error("Admin gift history error:", error);
+            return sendError(res, 500, "Unable to load gift history.");
+        }
+    }
+);
+
+// =====================================
+// RELATIONSHIP CARDS
+// =====================================
+
+const RELATIONSHIP_CARDS = [
+    {
+        id: "cp",
+        name: "CP Card",
+        emoji: "💑",
+        price: 8000,
+        frame: "CP_FRAME"
+    },
+    {
+        id: "best_friend",
+        name: "Best Friend Card",
+        emoji: "👫",
+        price: 8000,
+        frame: "BEST_FRIEND_FRAME"
+    },
+    {
+        id: "good_friend",
+        name: "Good Friend Card",
+        emoji: "🤝",
+        price: 8000,
+        frame: "GOOD_FRIEND_FRAME"
+    },
+    {
+        id: "game_friend",
+        name: "Game Friend Card",
+        emoji: "🎮",
+        price: 8000,
+        frame: "GAME_FRIEND_FRAME"
+    }
+];
+
+// =====================================
+// GET RELATIONSHIP CARDS
+// =====================================
+
+app.get(
+    "/relationship/cards",
+    authenticateUser,
+    requireFirebase,
+    (req, res) => {
+        res.json({
+            success: true,
+            cards: RELATIONSHIP_CARDS
+        });
+    }
+);
+
+// =====================================
+// SEND RELATIONSHIP REQUEST
+// =====================================
+
+app.post(
+    "/relationship/send",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const senderUid = req.user.uid;
+            const { receiverUid, cardId } = req.body || {};
+
+            const card = RELATIONSHIP_CARDS.find(
+                item => item.id === cardId
+            );
+
+            if (!validUid(receiverUid) || !card) {
+                return sendError(res, 400, "Invalid relationship details.");
+            }
+
+            if (senderUid === receiverUid) {
+                return sendError(res, 400, "You cannot send a card to yourself.");
+            }
+
+            const senderRef = db.collection("users").doc(senderUid);
+            const receiverRef = db.collection("users").doc(receiverUid);
+            const walletRef = db.collection("wallets").doc(senderUid);
+            const requestRef = db.collection("relationship_requests").doc();
+
+            await db.runTransaction(async transaction => {
+                const [
+                    senderDoc,
+                    receiverDoc,
+                    walletDoc
+                ] = await Promise.all([
+                    transaction.get(senderRef),
+                    transaction.get(receiverRef),
+                    transaction.get(walletRef)
+                ]);
+
+                if (!receiverDoc.exists) {
+                    throw new Error("RECEIVER_NOT_FOUND");
+                }
+
+                const sender = senderDoc.exists ? senderDoc.data() : {};
+                const receiver = receiverDoc.data();
+                const wallet = walletDoc.exists ? walletDoc.data() : {};
+
+                if (
+                    sender.relationshipStatus === "active" ||
+                    receiver.relationshipStatus === "active"
+                ) {
+                    throw new Error("ALREADY_IN_RELATIONSHIP");
+                }
+
+                const coins = Number(
+                    wallet.coins ?? sender.coins ?? 0
+                );
+
+                if (
+                    !Number.isSafeInteger(coins) ||
+                    coins < card.price
+                ) {
+                    throw new Error("INSUFFICIENT_COINS");
+                }
+
+                const newBalance = coins - card.price;
+
+                transaction.set(
+                    walletRef,
+                    {
+                        coins: newBalance,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
+
+                transaction.set(
+                    senderRef,
+                    {
+                        coins: newBalance,
+                        updatedAt: dateValue()
+                    },
+                    { merge: true }
+                );
+
+                transaction.set(requestRef, {
+                    senderUid,
+                    senderName: sender.name || sender.username || "User",
+                    receiverUid,
+                    receiverName: receiver.name || receiver.username || "User",
+                    cardId: card.id,
+                    cardName: card.name,
+                    cardEmoji: card.emoji,
+                    cardFrame: card.frame,
+                    price: card.price,
+                    status: "pending",
+                    createdAt: dateValue()
+                });
+            });
+
+            res.json({
+                success: true,
+                message: "Relationship request sent.",
+                requestId: requestRef.id,
+                coinsDeducted: 8000
+            });
+
+        } catch (error) {
+            console.error("Relationship send error:", error);
+
+            if (error.message === "RECEIVER_NOT_FOUND") {
+                return sendError(res, 404, "Receiver not found.");
+            }
+
+            if (error.message === "ALREADY_IN_RELATIONSHIP") {
+                return sendError(
+                    res,
+                    400,
+                    "One user already has an active relationship."
+                );
+            }
+
+            if (error.message === "INSUFFICIENT_COINS") {
+                return sendError(res, 400, "You need 8,000 coins.");
+            }
+
+            return sendError(
+                res,
+                500,
+                "Unable to send relationship request."
+            );
+        }
+    }
+);
+
+// =====================================
+// GET INCOMING AND OUTGOING REQUESTS
+// =====================================
+
+app.get(
+    "/relationship/requests",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+
+            const [
+                incomingSnapshot,
+                outgoingSnapshot
+            ] = await Promise.all([
+                db.collection("relationship_requests")
+                    .where("receiverUid", "==", uid)
+                    .limit(100)
+                    .get(),
+
+                db.collection("relationship_requests")
+                    .where("senderUid", "==", uid)
+                    .limit(100)
+                    .get()
+            ]);
+
+            res.json({
+                success: true,
+
+                incoming: incomingSnapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                })),
+
+                outgoing: outgoingSnapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }))
+            });
+
+        } catch (error) {
+            console.error("Relationship requests error:", error);
+            return sendError(res, 500, "Unable to load relationship requests.");
+        }
+    }
+);
+
+// =====================================
+// ACCEPT OR REJECT RELATIONSHIP REQUEST
+// =====================================
+
+app.post(
+    "/relationship/:requestId/decision",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+            const requestId = req.params.requestId;
+            const decision = req.body?.decision;
+
+            if (!["accept", "reject"].includes(decision)) {
+                return sendError(
+                    res,
+                    400,
+                    "Decision must be accept or reject."
+                );
+            }
+
+            const requestRef = db
+                .collection("relationship_requests")
+                .doc(requestId);
+
+            await db.runTransaction(async transaction => {
+                const requestDoc = await transaction.get(requestRef);
+
+                if (!requestDoc.exists) {
+                    throw new Error("REQUEST_NOT_FOUND");
+                }
+
+                const request = requestDoc.data();
+
+                if (request.receiverUid !== uid) {
+                    throw new Error("NOT_RECEIVER");
+                }
+
+                if (request.status !== "pending") {
+                    throw new Error("ALREADY_PROCESSED");
+                }
+
+                const senderRef = db.collection("users").doc(request.senderUid);
+                const receiverRef = db.collection("users").doc(uid);
+
+                const senderWalletRef = db.collection("wallets").doc(request.senderUid);
+                const receiverWalletRef = db.collection("wallets").doc(uid);
+
+                const [
+                    senderDoc,
+                    receiverDoc,
+                    senderWalletDoc,
+                    receiverWalletDoc
+                ] = await Promise.all([
+                    transaction.get(senderRef),
+                    transaction.get(receiverRef),
+                    transaction.get(senderWalletRef),
+                    transaction.get(receiverWalletRef)
+                ]);
+
+                if (!senderDoc.exists || !receiverDoc.exists) {
+                    throw new Error("USER_NOT_FOUND");
+                }
+
+                const sender = senderDoc.data();
+                const receiver = receiverDoc.data();
+
+                const senderWallet = senderWalletDoc.exists
+                    ? senderWalletDoc.data()
+                    : {};
+
+                const receiverWallet = receiverWalletDoc.exists
+                    ? receiverWalletDoc.data()
+                    : {};
+
+                if (decision === "accept") {
+                    if (
+                        sender.relationshipStatus === "active" ||
+                        receiver.relationshipStatus === "active"
+                    ) {
+                        throw new Error("ALREADY_IN_RELATIONSHIP");
+                    }
+
+                    const relationshipRef = db
+                        .collection("relationships")
+                        .doc();
+
+                    const relationshipSince =
+                        admin.firestore.Timestamp.now();
+
+                    const receiverCoins = Number(
+                        receiverWallet.coins ?? receiver.coins ?? 0
+                    );
+
+                    if (
+                        !Number.isSafeInteger(receiverCoins) ||
+                        receiverCoins < 0 ||
+                        receiverCoins + 4000 > Number.MAX_SAFE_INTEGER
+                    ) {
+                        throw new Error("INVALID_RECEIVER_BALANCE");
+                    }
+
+                    const newReceiverCoins = receiverCoins + 4000;
+
+                    transaction.set(relationshipRef, {
+                        senderUid: request.senderUid,
+                        senderName: request.senderName,
+                        receiverUid: uid,
+                        receiverName: request.receiverName,
+                        cardId: request.cardId,
+                        cardName: request.cardName,
+                        cardFrame: request.cardFrame,
+                        status: "active",
+                        createdAt: dateValue()
+                    });
+
+                    // Sender profile frame
+                    transaction.set(
+                        senderRef,
+                        {
+                            relationshipId: relationshipRef.id,
+                            relationshipType: request.cardId,
+                            relationshipFrame: request.cardFrame,
+                            relationshipPartnerUid: uid,
+                            relationshipPartnerName:
+                                receiver.name || receiver.username || "User",
+                            relationshipStatus: "active",
+                            relationshipSince,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    // Receiver profile frame and 4,000 coins
+                    transaction.set(
+                        receiverRef,
+                        {
+                            relationshipId: relationshipRef.id,
+                            relationshipType: request.cardId,
+                            relationshipFrame: request.cardFrame,
+                            relationshipPartnerUid: request.senderUid,
+                            relationshipPartnerName:
+                                sender.name || sender.username || "User",
+                            relationshipStatus: "active",
+                            relationshipSince,
+                            coins: newReceiverCoins,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.set(
+                        receiverWalletRef,
+                        {
+                            coins: newReceiverCoins,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.update(requestRef, {
+                        status: "accepted",
+                        relationshipId: relationshipRef.id,
+                        decidedAt: dateValue()
+                    });
+
+                } else {
+                    // Rejection: sender gets only 4,000 coins back.
+                    const senderCoins = Number(
+                        senderWallet.coins ?? sender.coins ?? 0
+                    );
+
+                    if (
+                        !Number.isSafeInteger(senderCoins) ||
+                        senderCoins < 0 ||
+                        senderCoins + 4000 > Number.MAX_SAFE_INTEGER
+                    ) {
+                        throw new Error("INVALID_SENDER_BALANCE");
+                    }
+
+                    const refundBalance = senderCoins + 4000;
+
+                    transaction.set(
+                        senderWalletRef,
+                        {
+                            coins: refundBalance,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.set(
+                        senderRef,
+                        {
+                            coins: refundBalance,
+                            updatedAt: dateValue()
+                        },
+                        { merge: true }
+                    );
+
+                    transaction.update(requestRef, {
+                        status: "rejected",
+                        decidedAt: dateValue(),
+                        senderRefund: 4000
+                    });
+                }
+            });
+
+            res.json({
+                success: true,
+                message: decision === "accept"
+                    ? "Relationship accepted. Receiver received 4,000 coins."
+                    : "Request rejected. Sender received 4,000 coins refund."
+            });
+
+        } catch (error) {
+            console.error("Relationship decision error:", error);
+
+            if (error.message === "REQUEST_NOT_FOUND") {
+                return sendError(res, 404, "Request not found.");
+            }
+
+            if (error.message === "NOT_RECEIVER") {
+                return sendError(res, 403, "Only receiver can decide.");
+            }
+
+            if (error.message === "ALREADY_PROCESSED") {
+                return sendError(res, 400, "Request already processed.");
+            }
+
+            if (error.message === "USER_NOT_FOUND") {
+                return sendError(res, 404, "User not found.");
+            }
+
+            if (error.message === "ALREADY_IN_RELATIONSHIP") {
+                return sendError(
+                    res,
+                    400,
+                    "User already has an active relationship."
+                );
+            }
+
+            if (
+                error.message === "INVALID_RECEIVER_BALANCE" ||
+                error.message === "INVALID_SENDER_BALANCE"
+            ) {
+                return sendError(res, 400, "Invalid wallet balance.");
+            }
+
+            return sendError(
+                res,
+                500,
+                "Unable to process relationship request."
+            );
+        }
+    }
+);
+
+// =====================================
+// GET MY ACTIVE RELATIONSHIP
+// =====================================
+
+app.get(
+    "/relationship/my",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const userDoc = await db
+                .collection("users")
+                .doc(req.user.uid)
+                .get();
+
+            const user = userDoc.exists ? userDoc.data() : {};
+
+            res.json({
+                success: true,
+
+                relationship:
+                    user.relationshipStatus === "active"
+                        ? {
+                            relationshipId: user.relationshipId || null,
+                            relationshipType: user.relationshipType || null,
+                            relationshipFrame: user.relationshipFrame || null,
+                            relationshipPartnerUid:
+                                user.relationshipPartnerUid || null,
+                            relationshipPartnerName:
+                                user.relationshipPartnerName || null,
+                            relationshipSince:
+                                user.relationshipSince || null,
+                            relationshipStatus: "active"
+                        }
+                        : null
+            });
+
+        } catch (error) {
+            console.error("My relationship error:", error);
+            return sendError(res, 500, "Unable to load relationship.");
+        }
+    }
+);
+
+// =====================================// =====================================
+// IMAGEKIT AUTHENTICATION CHECK
+// =====================================
+
+app.get("/imagekit-check", async (req, res) => {
+    try {
+        const privateKey = process.env.IMAGEKIT_PRIVATE_KEY?.trim();
+
+        if (!privateKey) {
+            return res.status(500).json({
+                success: false,
+                message: "ImageKit private key is missing."
+            });
+        }
+
+        const credentials = Buffer
+            .from(`${privateKey}:`)
+            .toString("base64");
+
+        const response = await fetch(
+            "https://api.imagekit.io/v1/files?limit=1",
+            {
+                method: "GET",
+                headers: {
+                    Authorization: `Basic ${credentials}`
                 }
             }
-        }
-    }
-}
+        );
 
-@Composable
-private fun FeatureCard(
-    feature: Feature,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF251A0B), ProfilePanel)
-                )
-            )
-            .border(1.dp, ProfileGold.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF34240E)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(feature.icon, contentDescription = feature.title, tint = ProfileGold, modifier = Modifier.size(21.dp))
+        const responseText = await response.text();
+
+        let providerData = {};
+        try {
+            providerData = JSON.parse(responseText);
+        } catch {
+            providerData = {};
         }
 
-        Spacer(Modifier.width(8.dp))
+        return res.status(200).json({
+            success: response.ok,
+            imagekitStatus: response.status,
+            message: response.ok
+                ? "ImageKit authentication successful."
+                : providerData.message || providerData.help || "ImageKit authentication failed."
+        });
 
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                feature.title,
-                color = Color.White,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
+    } catch (error) {
+        console.error("ImageKit check error:", error.message);
 
-            Text(
-                feature.subtitle,
-                color = ProfileMuted,
-                fontSize = 8.sp,
-                lineHeight = 11.sp
-            )
-        }
+        return res.status(500).json({
+            success: false,
+            message: "Unable to connect to ImageKit."
+        });
     }
-}
+});
+// UNKNOWN ROUTE
+// =====================================
 
-@Composable
-private fun LogoutButton(onLogout: () -> Unit) {
-    Button(
-        onClick = onLogout,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(50.dp),
-        shape = RoundedCornerShape(15.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = Color(0xFF2A1B08),
-            contentColor = ProfileGold
-        )
-    ) {
-        Text(
-            "⇥  Log out",
-            fontWeight = FontWeight.Bold
-        )
+app.use((req, res) => {
+    res.status(404).json({
+        success: false,
+        message: "Route not found."
+    });
+});
+
+// =====================================
+// ERROR HANDLER
+// =====================================
+
+app.use((error, req, res, next) => {
+    console.error("Server error:", error);
+
+    if (res.headersSent) {
+        return next(error);
     }
-}
 
-@Composable
-private fun SmallPill(
-    text: String,
-    onClick: () -> Unit
-) {
-    Text(
-        text = text,
-        modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Color(0xFF2A1B08))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        color = ProfileGold,
-        fontSize = 10.sp
-    )
-}
+    res.status(error.status || 500).json({
+        success: false,
+        message: error.message || "Internal server error."
+    });
+});
+
+// =====================================
+// EXPORT APP FOR VERCEL
+// =====================================
+
+export default app;
