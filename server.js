@@ -396,23 +396,24 @@ app.get("/gifts", (req, res) => {
 // LIVEKIT TOKEN
 // =====================================
 
-app.get("/token", async (req, res) => {
+app.get("/token", authenticateUser, async (req, res) => {
     try {
         if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
             return sendError(res, 500, "LiveKit is not configured.");
         }
 
-        const { room, identity } = req.query;
+        const { room } = req.query;
+        const identity = req.user.uid;
 
-        if (!validText(room, 100) || !validText(identity, 150)) {
-            return sendError(res, 400, "room and identity are required.");
+        if (!validText(room, 100) || !validUid(identity)) {
+            return sendError(res, 400, "A valid room name is required.");
         }
 
         const token = new AccessToken(
             LIVEKIT_API_KEY,
             LIVEKIT_API_SECRET,
             {
-                identity: identity.trim(),
+                identity,
                 ttl: "6h"
             }
         );
@@ -427,19 +428,18 @@ app.get("/token", async (req, res) => {
 
         const jwt = await token.toJwt();
 
-        res.json({
+        return res.json({
             success: true,
             token: jwt,
             url: LIVEKIT_URL,
             room: room.trim(),
-            identity: identity.trim()
+            identity
         });
     } catch (error) {
         console.error("LiveKit token error:", error);
         return sendError(res, 500, "Unable to create LiveKit token.");
     }
 });
-
 // =====================================
 // VIP PLANS
 // =====================================
