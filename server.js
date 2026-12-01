@@ -275,98 +275,85 @@ app.post(
     authenticateUser,
     async (req, res) => {
         try {
-            if (
-                !IMAGEKIT_PUBLIC_KEY ||
-                !IMAGEKIT_PRIVATE_KEY ||
-                !IMAGEKIT_URL_ENDPOINT
-            ) {
-                return sendError(res, 500, "ImageKit environment variables are missing.");
+            if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+                return sendError(res, 500, "Cloudinary environment variables are missing.");
+            }
+
+            if (!/^[a-zA-Z0-9_-]+$/.test(CLOUDINARY_CLOUD_NAME)) {
+                return sendError(res, 500, "Cloudinary cloud name is invalid.");
             }
 
             const { file, fileName, mimeType } = req.body || {};
-
             if (!file || !fileName || !mimeType) {
                 return sendError(res, 400, "Image file, file name and image type are required.");
             }
 
-            if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+            const extensionByMime = {
+                "image/jpeg": "jpg",
+                "image/png": "png",
+                "image/webp": "webp"
+            };
+            const extension = extensionByMime[mimeType];
+            if (!extension) {
                 return sendError(res, 400, "Only JPG, PNG and WEBP images are allowed.");
             }
 
-            const base64Data = file.replace(
+            const base64Data = String(file).replace(
                 /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
                 ""
             );
-
             const imageBuffer = Buffer.from(base64Data, "base64");
-
-            if (
-                imageBuffer.length === 0 ||
-                imageBuffer.length > 3 * 1024 * 1024
-            ) {
-                return sendError(res, 400, "Image must be smaller than 3 MB.");
+            if (imageBuffer.length === 0 || imageBuffer.length > 3 * 1024 * 1024) {
+                return sendError(res, 400, "Screenshot must be smaller than 3 MB.");
             }
 
+            const safeFileName = `recharge_${req.user.uid}_${Date.now()}.${extension}`;
             const formData = new FormData();
-
-            formData.append(
-                "file",
-                new Blob([imageBuffer], { type: mimeType }),
-                fileName
-            );
-
-            formData.append("fileName", `KKLive_${Date.now()}_${fileName}`);
-            formData.append("folder", "/KKLive/RechargeScreenshots");
+            formData.append("file", new Blob([imageBuffer], { type: mimeType }), safeFileName);
+            formData.append("folder", "KKLive/RechargeScreenshots");
+            formData.append("public_id", safeFileName.replace(/\.[^.]+$/, ""));
 
             const credentials = Buffer.from(
-                `${IMAGEKIT_PRIVATE_KEY}:`
+                `${CLOUDINARY_API_KEY}:${CLOUDINARY_API_SECRET}`
             ).toString("base64");
-
             const response = await fetch(
-                "https://upload.imagekit.io/api/v1/files/upload",
+                `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`,
                 {
                     method: "POST",
-                    headers: {
-                        Authorization: `Basic ${credentials}`
-                    },
+                    headers: { Authorization: `Basic ${credentials}` },
                     body: formData
                 }
             );
 
             const responseText = await response.text();
             let data;
-
             try {
                 data = JSON.parse(responseText);
             } catch {
-                return sendError(res, 502, "ImageKit returned an invalid response.");
+                return sendError(res, 502, "Cloudinary returned an unreadable response.");
             }
 
             if (!response.ok) {
-                return sendError(
-                    res,
-                    502,
-                    data.message || data.help || "ImageKit upload failed."
-                );
+                const message = data.error?.message || "Cloudinary screenshot upload failed.";
+                console.error("Cloudinary recharge screenshot upload failed:", response.status, message);
+                return sendError(res, 502, message);
             }
-
-            if (!data.url) {
-                return sendError(res, 502, "Image URL was not returned.");
+            if (!data.secure_url) {
+                return sendError(res, 502, "Cloudinary did not return a screenshot URL.");
             }
 
             return res.json({
                 success: true,
-                message: "Screenshot uploaded successfully.",
-                url: data.url,
-                fileId: data.fileId || null
+                message: "Payment screenshot uploaded successfully.",
+                url: data.secure_url,
+                publicId: data.public_id || null
             });
         } catch (error) {
-            console.error("Screenshot upload error:", error);
+            console.error("Cloudinary recharge screenshot upload error:", error);
             return sendError(res, 500, "Screenshot upload failed.");
         }
     }
 );
-
 // =====================================
 // SERVER HEALTH CHECK
 // =====================================
@@ -775,13 +762,20 @@ app.post(
                 return sendError(res, 400, "Transaction reference is required.");
             }
 
+            const validCloudinaryScreenshot =
+                CLOUDINARY_CLOUD_NAME &&
+                screenshotUrl?.startsWith(
+                    `https://res.cloudinary.com/${CLOUDINARY_CLOUD_NAME}/`
+                );
+            const validLegacyImageKitScreenshot =
+                IMAGEKIT_URL_ENDPOINT &&
+                screenshotUrl?.startsWith(IMAGEKIT_URL_ENDPOINT);
+
             if (
                 !validText(screenshotUrl, 1000) ||
-                !screenshotUrl.startsWith(
-                    IMAGEKIT_URL_ENDPOINT || "https://ik.imagekit.io/"
-                )
+                (!validCloudinaryScreenshot && !validLegacyImageKitScreenshot)
             ) {
-                return sendError(res, 400, "Valid ImageKit screenshot URL is required.");
+                return sendError(res, 400, "A valid Cloudinary screenshot URL is required.");
             }
 
             const requestRef = await db.collection("recharge_requests").add({
@@ -2232,3 +2226,4 @@ app.use((error, req, res, next) => {
 // =====================================
 
 export default app;
+
