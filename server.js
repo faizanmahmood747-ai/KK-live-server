@@ -4,7 +4,7 @@ import admin from "firebase-admin";
 
 const app = express();
 app.use((req, res, next) => {
-    res.setHeader("X-KK-Server", "KK-LIVE-RECHARGE-CHECK-1");
+    res.setHeader("X-KK-Server", "KK-LIVE-INBOX-MUTUAL-FOLLOW-1");
     console.log("KK LIVE REQUEST:", req.method, req.originalUrl);
     next();
 });
@@ -379,6 +379,156 @@ app.get("/gifts", (req, res) => {
     res.json({ success: true, gifts: GIFTS });
 });
 
+// =====================================
+// MUTUAL FOLLOW INBOX
+// =====================================
+
+function inboxChatId(uidA, uidB) {
+    return [uidA, uidB].sort().join("__");
+}
+
+async function usersMutuallyFollow(uidA, uidB) {
+    const forwardRef = db.collection("users").doc(uidA).collection("following").doc(uidB);
+    const reverseRef = db.collection("users").doc(uidB).collection("following").doc(uidA);
+    const [forward, reverse] = await Promise.all([forwardRef.get(), reverseRef.get()]);
+    return forward.exists && reverse.exists;
+}
+
+app.get("/inbox/people", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const userRef = db.collection("users").doc(uid);
+        const [usersSnapshot, followingSnapshot, followersSnapshot] = await Promise.all([
+            db.collection("users").limit(300).get(),
+            userRef.collection("following").get(),
+            userRef.collection("followers").get()
+        ]);
+        const following = new Set(followingSnapshot.docs.map(doc => doc.id));
+        const followers = new Set(followersSnapshot.docs.map(doc => doc.id));
+        const people = usersSnapshot.docs.filter(doc => doc.id !== uid).map(doc => {
+            const data = doc.data();
+            const youFollow = following.has(doc.id);
+            const followsYou = followers.has(doc.id);
+            return {
+                uid: doc.id,
+                displayName: String(data.displayName || data.name || "KK Live User").slice(0, 80),
+                youFollow,
+                followsYou,
+                canMessage: youFollow && followsYou
+            };
+        });
+        return res.json({ success: true, people });
+    } catch (error) {
+        console.error("Inbox people error:", error);
+        return sendError(res, 500, "Unable to load Inbox users.");
+    }
+});
+
+app.post("/follow/:targetUid", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const targetUid = req.params.targetUid;
+        if (!validUid(targetUid) || targetUid === uid) {
+            return sendError(res, 400, "Invalid user to follow.");
+        }
+        const targetRef = db.collection("users").doc(targetUid);
+        const followingRef = db.collection("users").doc(uid).collection("following").doc(targetUid);
+        const followerRef = targetRef.collection("followers").doc(uid);
+        await db.runTransaction(async transaction => {
+            const target = await transaction.get(targetRef);
+            if (!target.exists) throw new Error("FOLLOW_TARGET_NOT_FOUND");
+            transaction.set(followingRef, { uid: targetUid, followedAt: dateValue() }, { merge: true });
+            transaction.set(followerRef, { uid, followedAt: dateValue() }, { merge: true });
+        });
+        return res.json({ success: true, following: true, canMessage: await usersMutuallyFollow(uid, targetUid) });
+    } catch (error) {
+        if (error.message === "FOLLOW_TARGET_NOT_FOUND") return sendError(res, 404, "User not found.");
+        console.error("Follow user error:", error);
+        return sendError(res, 500, "Unable to follow user.");
+    }
+});
+
+app.delete("/follow/:targetUid", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const targetUid = req.params.targetUid;
+        if (!validUid(targetUid) || targetUid === uid) return sendError(res, 400, "Invalid user to unfollow.");
+        const batch = db.batch();
+        batch.delete(db.collection("users").doc(uid).collection("following").doc(targetUid));
+        batch.delete(db.collection("users").doc(targetUid).collection("followers").doc(uid));
+        await batch.commit();
+        return res.json({ success: true, following: false, canMessage: false });
+    } catch (error) {
+        console.error("Unfollow user error:", error);
+        return sendError(res, 500, "Unable to unfollow user.");
+    }
+});
+
+app.get("/messages/:otherUid", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const otherUid = req.params.otherUid;
+        if (!validUid(otherUid) || otherUid === uid) return sendError(res, 400, "Invalid message recipient.");
+        if (!(await usersMutuallyFollow(uid, otherUid))) return sendError(res, 403, "Follow each other before messaging.");
+        const chatId = inboxChatId(uid, otherUid);
+        const snapshot = await db.collection("chats").doc(chatId).collection("messages")
+            .orderBy("createdAt", "desc").limit(100).get();
+        const messages = snapshot.docs.reverse().map(doc => {
+            const data = doc.data();
+            return {
+                id: doc.id,
+                senderUid: data.senderUid || "",
+                recipientUid: data.recipientUid || "",
+                text: data.text || "",
+                createdAt: data.createdAt?.toMillis?.() || 0
+            };
+        });
+        return res.json({ success: true, messages });
+    } catch (error) {
+        console.error("Inbox messages error:", error);
+        return sendError(res, 500, "Unable to load messages.");
+    }
+});
+
+app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const otherUid = req.params.otherUid;
+        const text = req.body?.text;
+        if (!validUid(otherUid) || otherUid === uid) return sendError(res, 400, "Invalid message recipient.");
+        if (!validText(text, 2000)) return sendError(res, 400, "Message must contain 1 to 2,000 characters.");
+
+        const chatId = inboxChatId(uid, otherUid);
+        const chatRef = db.collection("chats").doc(chatId);
+        const messageRef = chatRef.collection("messages").doc();
+        const forwardRef = db.collection("users").doc(uid).collection("following").doc(otherUid);
+        const reverseRef = db.collection("users").doc(otherUid).collection("following").doc(uid);
+        await db.runTransaction(async transaction => {
+            const [forward, reverse] = await Promise.all([
+                transaction.get(forwardRef),
+                transaction.get(reverseRef)
+            ]);
+            if (!forward.exists || !reverse.exists) throw new Error("MUTUAL_FOLLOW_REQUIRED");
+            transaction.set(messageRef, {
+                senderUid: uid,
+                recipientUid: otherUid,
+                text: text.trim(),
+                createdAt: dateValue()
+            });
+            transaction.set(chatRef, {
+                participants: [uid, otherUid],
+                lastMessage: text.trim().slice(0, 300),
+                lastSenderUid: uid,
+                updatedAt: dateValue()
+            }, { merge: true });
+        });
+        return res.json({ success: true, messageId: messageRef.id });
+    } catch (error) {
+        if (error.message === "MUTUAL_FOLLOW_REQUIRED") return sendError(res, 403, "Follow each other before messaging.");
+        console.error("Send inbox message error:", error);
+        return sendError(res, 500, "Unable to send message.");
+    }
+});
 // =====================================
 // LIVEKIT TOKEN
 // =====================================
@@ -2226,4 +2376,5 @@ app.use((error, req, res, next) => {
 // =====================================
 
 export default app;
+
 
