@@ -98,6 +98,12 @@ const VIP_PLANS = {
     12: { level: 12, name: "VIP 12", price: 1000000 }
 };
 
+const PROFILE_STORE_ITEMS = [
+    { id: "frame_gold", name: "Royal Gold Frame", description: "A premium gold profile border.", emoji: "👑", price: 5000, kind: "frame" },
+    { id: "frame_purple", name: "Purple Neon Frame", description: "A bright purple profile border.", emoji: "💜", price: 5000, kind: "frame" },
+    { id: "frame_red", name: "Ruby Red Frame", description: "A bold red profile border.", emoji: "❤️", price: 5000, kind: "frame" }
+];
+
 // =====================================
 // WITHDRAWAL SETTINGS
 // =====================================
@@ -820,6 +826,102 @@ app.get(
         }
     }
 );
+
+// =====================================
+// PROFILE STORE
+// =====================================
+
+app.get("/store", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const [userDoc, walletDoc] = await Promise.all([
+            db.collection("users").doc(uid).get(),
+            db.collection("wallets").doc(uid).get()
+        ]);
+        const user = userDoc.exists ? userDoc.data() : {};
+        const wallet = walletDoc.exists ? walletDoc.data() : {};
+        return res.json({
+            success: true,
+            items: PROFILE_STORE_ITEMS,
+            coins: Number(wallet.coins ?? user.coins ?? 0),
+            ownedItems: Array.isArray(user.ownedStoreItems) ? user.ownedStoreItems : [],
+            equippedFrame: String(user.activeProfileFrame || "")
+        });
+    } catch (error) {
+        console.error("Profile store load error:", error);
+        return sendError(res, 500, "Unable to load the profile store.");
+    }
+});
+
+app.post("/store/purchase", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const item = PROFILE_STORE_ITEMS.find(entry => entry.id === req.body?.itemId);
+        if (!item) return sendError(res, 400, "Choose a valid store item.");
+
+        const userRef = db.collection("users").doc(uid);
+        const walletRef = db.collection("wallets").doc(uid);
+        const logRef = db.collection("admin_logs").doc();
+        let updatedCoins = 0;
+
+        await db.runTransaction(async transaction => {
+            const [userDoc, walletDoc] = await Promise.all([
+                transaction.get(userRef),
+                transaction.get(walletRef)
+            ]);
+            const user = userDoc.exists ? userDoc.data() : {};
+            const wallet = walletDoc.exists ? walletDoc.data() : {};
+            const ownedItems = Array.isArray(user.ownedStoreItems) ? user.ownedStoreItems : [];
+            if (ownedItems.includes(item.id)) throw new Error("STORE_ITEM_OWNED");
+
+            const coins = Number(wallet.coins ?? user.coins ?? 0);
+            if (!Number.isSafeInteger(coins) || coins < 0) throw new Error("INVALID_WALLET_BALANCE");
+            if (coins < item.price) throw new Error("INSUFFICIENT_COINS");
+            updatedCoins = coins - item.price;
+
+            transaction.set(walletRef, { coins: updatedCoins, updatedAt: dateValue() }, { merge: true });
+            transaction.set(userRef, {
+                coins: updatedCoins,
+                ownedStoreItems: [...ownedItems, item.id],
+                updatedAt: dateValue()
+            }, { merge: true });
+            transaction.set(logRef, {
+                type: "store_purchase",
+                uid,
+                itemId: item.id,
+                itemName: item.name,
+                coinsSpent: item.price,
+                createdAt: dateValue()
+            });
+        });
+
+        return res.json({ success: true, message: `${item.name} purchased.`, coins: updatedCoins });
+    } catch (error) {
+        console.error("Profile store purchase error:", error);
+        if (error.message === "STORE_ITEM_OWNED") return sendError(res, 400, "You already own this item.");
+        if (error.message === "INSUFFICIENT_COINS") return sendError(res, 400, "Not enough Xcoins.");
+        if (error.message === "INVALID_WALLET_BALANCE") return sendError(res, 400, "Your wallet balance is invalid.");
+        return sendError(res, 500, "Unable to purchase this item.");
+    }
+});
+
+app.post("/store/equip", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const uid = req.user.uid;
+        const item = PROFILE_STORE_ITEMS.find(entry => entry.id === req.body?.itemId && entry.kind === "frame");
+        if (!item) return sendError(res, 400, "Choose a valid profile frame.");
+        const userRef = db.collection("users").doc(uid);
+        const userDoc = await userRef.get();
+        const user = userDoc.exists ? userDoc.data() : {};
+        const ownedItems = Array.isArray(user.ownedStoreItems) ? user.ownedStoreItems : [];
+        if (!ownedItems.includes(item.id)) return sendError(res, 403, "Purchase this frame before equipping it.");
+        await userRef.set({ activeProfileFrame: item.id, updatedAt: dateValue() }, { merge: true });
+        return res.json({ success: true, equippedFrame: item.id, message: `${item.name} equipped.` });
+    } catch (error) {
+        console.error("Profile store equip error:", error);
+        return sendError(res, 500, "Unable to equip this frame.");
+    }
+});
 
 // =====================================
 // SEND GIFT
