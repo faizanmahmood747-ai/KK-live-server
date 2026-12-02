@@ -1,10 +1,11 @@
 import express from "express";
+import { createHash } from "node:crypto";
 import { AccessToken } from "livekit-server-sdk";
 import admin from "firebase-admin";
 
 const app = express();
 app.use((req, res, next) => {
-    res.setHeader("X-KK-Server", "KK-LIVE-INBOX-MUTUAL-FOLLOW-1");
+    res.setHeader("X-KK-Server", "KK-LIVE-PUSH-NOTIFICATIONS-1");
     console.log("KK LIVE REQUEST:", req.method, req.originalUrl);
     next();
 });
@@ -417,12 +418,7 @@ app.get("/inbox/people", authenticateUser, requireFirebase, async (req, res) => 
                 canMessage: youFollow && followsYou
             };
         });
-        return res.json({
-            success: true,
-            followingCount: following.size,
-            followersCount: followers.size,
-            people
-        });
+        return res.json({ success: true, followingCount: following.size, followersCount: followers.size, people });
     } catch (error) {
         console.error("Inbox people error:", error);
         return sendError(res, 500, "Unable to load Inbox users.");
@@ -469,6 +465,22 @@ app.delete("/follow/:targetUid", authenticateUser, requireFirebase, async (req, 
     }
 });
 
+app.post("/notifications/register", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const token = req.body?.token;
+        if (!validText(token, 4096)) return sendError(res, 400, "A valid notification token is required.");
+        const uid = req.user.uid;
+        const tokenId = createHash("sha256").update(token.trim()).digest("hex");
+        await db.collection("users").doc(uid).collection("fcmTokens").doc(tokenId).set({
+            token: token.trim(),
+            updatedAt: dateValue()
+        }, { merge: true });
+        return res.json({ success: true });
+    } catch (error) {
+        console.error("Notification token registration error:", error);
+        return sendError(res, 500, "Could not register this device for notifications.");
+    }
+});
 app.get("/messages/:otherUid", authenticateUser, requireFirebase, async (req, res) => {
     try {
         const uid = req.user.uid;
@@ -527,6 +539,41 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
                 updatedAt: dateValue()
             }, { merge: true });
         });
+        // Notification delivery is best-effort: a push failure must not undo a saved message.
+        try {
+            const [recipientTokens, senderProfile] = await Promise.all([
+                db.collection("users").doc(otherUid).collection("fcmTokens").get(),
+                db.collection("users").doc(uid).get()
+            ]);
+            const senderData = senderProfile.exists ? senderProfile.data() : {};
+            const senderName = String(senderData.displayName || senderData.name || "KK Live user").slice(0, 80);
+            await Promise.allSettled(recipientTokens.docs.map(async tokenDoc => {
+                const fcmToken = tokenDoc.get("token");
+                if (!validText(fcmToken, 4096)) return;
+                try {
+                    await admin.messaging().send({
+                        token: fcmToken,
+                        notification: {
+                            title: `${senderName} sent you a message`,
+                            body: "Open K.K Live to read your message."
+                        },
+                        data: {
+                            type: "direct_message",
+                            senderUid: uid,
+                            chatId
+                        }
+                    });
+                } catch (pushError) {
+                    const code = pushError?.code || "";
+                    if (code.includes("registration-token-not-registered") || code.includes("invalid-registration-token")) {
+                        await tokenDoc.ref.delete().catch(() => {});
+                    }
+                    console.warn("Push notification delivery failed:", code || pushError.message);
+                }
+            }));
+        } catch (pushError) {
+            console.warn("Push notification lookup failed:", pushError.message);
+        }
         return res.json({ success: true, messageId: messageRef.id });
     } catch (error) {
         if (error.message === "MUTUAL_FOLLOW_REQUIRED") return sendError(res, 403, "Follow each other before messaging.");
@@ -2381,6 +2428,7 @@ app.use((error, req, res, next) => {
 // =====================================
 
 export default app;
+
 
 
 
