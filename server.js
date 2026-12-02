@@ -1754,6 +1754,55 @@ app.get(
 // ADMIN GIFT HISTORY
 // =====================================
 
+// A signed-in user may view gifts received by their own account only.
+app.get(
+    "/profile/gifts",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const uid = req.user.uid;
+            const snapshot = await db
+                .collection("admin_logs")
+                .where("hostUid", "==", uid)
+                .limit(500)
+                .get();
+
+            const gifts = snapshot.docs
+                .map(doc => {
+                    const data = doc.data();
+                    if (data.type !== "gift") return null;
+                    const giftInfo = GIFTS.find(item => item.id === data.giftId) || {};
+                    const createdAt = data.createdAt?.toDate
+                        ? data.createdAt.toDate().toISOString()
+                        : null;
+
+                    return {
+                        id: doc.id,
+                        giftId: data.giftId || "",
+                        giftName: data.giftName || giftInfo.name || "Gift",
+                        giftEmoji: data.giftEmoji || giftInfo.emoji || "🎁",
+                        senderUid: data.senderUid || "",
+                        quantity: Number(data.quantity || 1),
+                        coins: Number(data.coins || 0),
+                        diamonds: Number(data.diamonds || 0),
+                        createdAt,
+                        sortTime: createdAt ? Date.parse(createdAt) : 0
+                    };
+                })
+                .filter(Boolean)
+                .sort((a, b) => b.sortTime - a.sortTime)
+                .map(({ sortTime, ...gift }) => gift);
+
+            const total = gifts.reduce((sum, gift) => sum + gift.quantity, 0);
+            return res.json({ success: true, gifts, total });
+        } catch (error) {
+            console.error("Profile gift gallery error:", error);
+            return sendError(res, 500, "Unable to load your gift gallery.");
+        }
+    }
+);
+
 app.get(
     "/admin/gifts",
     authenticateUser,
