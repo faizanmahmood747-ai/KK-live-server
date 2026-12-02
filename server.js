@@ -487,6 +487,36 @@ app.post("/notifications/register", authenticateUser, requireFirebase, async (re
         return sendError(res, 500, "Could not register this device for notifications.");
     }
 });
+
+app.get("/settings/notifications", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const userDoc = await db.collection("users").doc(req.user.uid).get();
+        const user = userDoc.exists ? userDoc.data() : {};
+        return res.json({
+            success: true,
+            enabled: user.messageNotificationsEnabled !== false
+        });
+    } catch (error) {
+        console.error("Notification settings read error:", error);
+        return sendError(res, 500, "Unable to load notification settings.");
+    }
+});
+
+app.post("/settings/notifications", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        if (typeof req.body?.enabled !== "boolean") {
+            return sendError(res, 400, "Choose whether notifications should be on or off.");
+        }
+        await db.collection("users").doc(req.user.uid).set({
+            messageNotificationsEnabled: req.body.enabled,
+            updatedAt: dateValue()
+        }, { merge: true });
+        return res.json({ success: true, enabled: req.body.enabled });
+    } catch (error) {
+        console.error("Notification settings save error:", error);
+        return sendError(res, 500, "Unable to save notification settings.");
+    }
+});
 app.get("/messages/:otherUid", authenticateUser, requireFirebase, async (req, res) => {
     try {
         const uid = req.user.uid;
@@ -547,10 +577,14 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
         });
         // Notification delivery is best-effort: a push failure must not undo a saved message.
         try {
-            const [recipientTokens, senderProfile] = await Promise.all([
+            const [recipientTokens, senderProfile, recipientProfile] = await Promise.all([
                 db.collection("users").doc(otherUid).collection("fcmTokens").get(),
-                db.collection("users").doc(uid).get()
+                db.collection("users").doc(uid).get(),
+                db.collection("users").doc(otherUid).get()
             ]);
+            if (recipientProfile.exists && recipientProfile.get("messageNotificationsEnabled") === false) {
+                return res.json({ success: true, messageId: messageRef.id, notificationSkipped: true });
+            }
             const senderData = senderProfile.exists ? senderProfile.data() : {};
             const senderName = String(senderData.displayName || senderData.name || "KK Live user").slice(0, 80);
             await Promise.allSettled(recipientTokens.docs.map(async tokenDoc => {
