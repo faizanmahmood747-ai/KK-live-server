@@ -417,7 +417,12 @@ app.get("/inbox/people", authenticateUser, requireFirebase, async (req, res) => 
                 canMessage: youFollow && followsYou
             };
         });
-        return res.json({ success: true, people });
+        return res.json({
+            success: true,
+            followingCount: following.size,
+            followersCount: followers.size,
+            people
+        });
     } catch (error) {
         console.error("Inbox people error:", error);
         return sendError(res, 500, "Unable to load Inbox users.");
@@ -2376,5 +2381,6 @@ app.use((error, req, res, next) => {
 // =====================================
 
 export default app;
+
 
 
