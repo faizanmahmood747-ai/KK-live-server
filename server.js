@@ -1803,6 +1803,86 @@ app.get(
     }
 );
 
+// Record one latest visit per visitor and allow users to read their own visitor list.
+app.post(
+    "/profile/visit/:targetUid",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const visitorUid = req.user.uid;
+            const targetUid = req.params.targetUid;
+            if (!validUid(targetUid) || targetUid === visitorUid) {
+                return sendError(res, 400, "Invalid profile to visit.");
+            }
+
+            const [targetDoc, visitorDoc] = await Promise.all([
+                db.collection("users").doc(targetUid).get(),
+                db.collection("users").doc(visitorUid).get()
+            ]);
+            if (!targetDoc.exists) return sendError(res, 404, "This user profile was not found.");
+
+            const target = targetDoc.data() || {};
+            const visitor = visitorDoc.exists ? visitorDoc.data() || {} : {};
+            const visitorName = String(visitor.displayName || visitor.name || req.user.name || "KK Live User").slice(0, 80);
+            const visitorPhoto = String(visitor.photoUrl || visitor.avatarUrl || "").slice(0, 500);
+            const visitorCountry = String(visitor.country || "").slice(0, 80);
+
+            await db.collection("users").doc(targetUid)
+                .collection("visitors").doc(visitorUid).set({
+                    visitorUid,
+                    visitorName,
+                    visitorPhoto,
+                    visitorCountry,
+                    visitedAt: dateValue()
+                }, { merge: true });
+
+            return res.json({
+                success: true,
+                profile: {
+                    uid: targetUid,
+                    name: String(target.displayName || target.name || "KK Live User").slice(0, 80),
+                    country: String(target.country || "").slice(0, 80),
+                    photoUrl: String(target.photoUrl || target.avatarUrl || "").slice(0, 500),
+                    vipLevel: Number(target.vipLevel || 0)
+                }
+            });
+        } catch (error) {
+            console.error("Profile visit error:", error);
+            return sendError(res, 500, "Could not open this profile.");
+        }
+    }
+);
+
+app.get(
+    "/profile/visitors",
+    authenticateUser,
+    requireFirebase,
+    async (req, res) => {
+        try {
+            const snapshot = await db.collection("users").doc(req.user.uid)
+                .collection("visitors").orderBy("visitedAt", "desc").limit(100).get();
+            const visitors = snapshot.docs.map(doc => {
+                const data = doc.data() || {};
+                const visitedAt = data.visitedAt?.toDate
+                    ? data.visitedAt.toDate().toISOString()
+                    : null;
+                return {
+                    uid: data.visitorUid || doc.id,
+                    name: data.visitorName || "KK Live User",
+                    country: data.visitorCountry || "",
+                    photoUrl: data.visitorPhoto || "",
+                    visitedAt
+                };
+            });
+            return res.json({ success: true, visitors, visitorsCount: visitors.length });
+        } catch (error) {
+            console.error("Profile visitors error:", error);
+            return sendError(res, 500, "Unable to load your visitors.");
+        }
+    }
+);
+
 app.get(
     "/admin/gifts",
     authenticateUser,
