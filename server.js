@@ -132,6 +132,19 @@ function dateValue() {
     return admin.firestore.FieldValue.serverTimestamp();
 }
 
+async function recordInboxUpdate(uid, update) {
+    if (!firebaseReady || !validUid(uid)) return;
+    await db.collection("users").doc(uid).collection("inbox_updates").add({
+        category: update.category === "events" ? "events" : "notifications",
+        type: String(update.type || "activity").slice(0, 40),
+        title: String(update.title || "K.K Live update").slice(0, 100),
+        body: String(update.body || "").slice(0, 240),
+        actorUid: String(update.actorUid || "").slice(0, 150),
+        isRead: false,
+        createdAt: dateValue()
+    });
+}
+
 function sendError(res, status, message) {
     return res.status(status).json({
         success: false,
@@ -431,6 +444,53 @@ app.get("/inbox/people", authenticateUser, requireFirebase, async (req, res) => 
     }
 });
 
+app.get("/inbox/updates", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const category = req.query.category;
+        if (!["events", "notifications"].includes(category)) {
+            return sendError(res, 400, "Choose Events or Notifications.");
+        }
+        const snapshot = await db.collection("users").doc(req.user.uid)
+            .collection("inbox_updates").where("category", "==", category).limit(100).get();
+        const updates = snapshot.docs.map(doc => {
+            const data = doc.data() || {};
+            const createdAt = data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : "";
+            return {
+                id: doc.id,
+                type: data.type || "activity",
+                title: data.title || "K.K Live update",
+                body: data.body || "",
+                actorUid: data.actorUid || "",
+                isRead: Boolean(data.isRead),
+                createdAt,
+                sortTime: createdAt ? Date.parse(createdAt) : 0
+            };
+        }).sort((a, b) => b.sortTime - a.sortTime).map(({ sortTime, ...item }) => item);
+        return res.json({ success: true, updates });
+    } catch (error) {
+        console.error("Inbox updates error:", error);
+        return sendError(res, 500, "Unable to load Inbox updates.");
+    }
+});
+
+app.post("/inbox/updates/read", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const category = req.body?.category;
+        if (!["events", "notifications"].includes(category)) {
+            return sendError(res, 400, "Choose Events or Notifications.");
+        }
+        const snapshot = await db.collection("users").doc(req.user.uid)
+            .collection("inbox_updates").where("category", "==", category).limit(100).get();
+        const batch = db.batch();
+        snapshot.docs.forEach(doc => batch.update(doc.ref, { isRead: true }));
+        if (!snapshot.empty) await batch.commit();
+        return res.json({ success: true, markedRead: snapshot.size });
+    } catch (error) {
+        console.error("Inbox update read error:", error);
+        return sendError(res, 500, "Unable to mark Inbox updates as read.");
+    }
+});
+
 app.post("/follow/:targetUid", authenticateUser, requireFirebase, async (req, res) => {
     try {
         const uid = req.user.uid;
@@ -577,6 +637,13 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
         });
         // Notification delivery is best-effort: a push failure must not undo a saved message.
         try {
+            await recordInboxUpdate(otherUid, {
+                category: "notifications",
+                type: "message",
+                title: "New message",
+                body: "You received a new K.K Live message. Open Inbox to read it.",
+                actorUid: uid
+            }).catch(error => console.warn("Inbox message update save failed:", error.message));
             const [recipientTokens, senderProfile, recipientProfile] = await Promise.all([
                 db.collection("users").doc(otherUid).collection("fcmTokens").get(),
                 db.collection("users").doc(uid).get(),
@@ -1048,6 +1115,27 @@ app.post(
                     createdAt: dateValue()
                 });
             });
+
+            const [senderProfile, hostProfile] = await Promise.all([
+                db.collection("users").doc(senderUid).get(),
+                db.collection("users").doc(hostUid).get()
+            ]);
+            const senderName = String((senderProfile.exists && (senderProfile.get("displayName") || senderProfile.get("name"))) || "A user").slice(0, 80);
+            const hostName = String((hostProfile.exists && (hostProfile.get("displayName") || hostProfile.get("name"))) || "A user").slice(0, 80);
+            await Promise.all([
+                recordInboxUpdate(hostUid, {
+                    category: "events", type: "gift_received", title: "Gift received",
+                    body: `${senderName} sent ${quantity} ${gift.name}${quantity > 1 ? "s" : ""}.`, actorUid: senderUid
+                }),
+                recordInboxUpdate(hostUid, {
+                    category: "notifications", type: "gift_received", title: "New gift",
+                    body: `${senderName} sent you ${quantity} ${gift.name}${quantity > 1 ? "s" : ""}.`, actorUid: senderUid
+                }),
+                recordInboxUpdate(senderUid, {
+                    category: "events", type: "gift_sent", title: "Gift sent",
+                    body: `You sent ${quantity} ${gift.name}${quantity > 1 ? "s" : ""} to ${hostName}.`, actorUid: hostUid
+                })
+            ].map(promise => promise.catch(error => console.warn("Gift Inbox update save failed:", error.message))));
 
             res.json({
                 success: true,
@@ -1973,6 +2061,11 @@ app.post(
                     visitedAt: dateValue()
                 }, { merge: true });
 
+            await recordInboxUpdate(targetUid, {
+                category: "events", type: "profile_visit", title: "New profile visitor",
+                body: `${visitorName} visited your profile.`, actorUid: visitorUid
+            }).catch(error => console.warn("Visitor event save failed:", error.message));
+
             return res.json({
                 success: true,
                 profile: {
@@ -2268,6 +2361,21 @@ app.post(
                 });
             });
 
+            await Promise.all([
+                recordInboxUpdate(receiverUid, {
+                    category: "notifications", type: "friend_request", title: "New friend request",
+                    body: `${sender.name || sender.username || "A user"} sent you a relationship request.`, actorUid: senderUid
+                }),
+                recordInboxUpdate(receiverUid, {
+                    category: "events", type: "friend_request", title: "Relationship request received",
+                    body: `${sender.name || sender.username || "A user"} sent you a ${card.name} request.`, actorUid: senderUid
+                }),
+                recordInboxUpdate(senderUid, {
+                    category: "events", type: "friend_request_sent", title: "Request sent",
+                    body: `Your ${card.name} request was sent to ${receiver.name || receiver.username || "a user"}.`, actorUid: receiverUid
+                })
+            ].map(promise => promise.catch(error => console.warn("Relationship Inbox update save failed:", error.message))));
+
             res.json({
                 success: true,
                 message: "Relationship request sent.",
@@ -2559,6 +2667,26 @@ app.post(
                     });
                 }
             });
+
+            const completedRequestDoc = await requestRef.get();
+            const completedRequest = completedRequestDoc.exists ? completedRequestDoc.data() : {};
+            const senderName = String(completedRequest.senderName || "A user").slice(0, 80);
+            const cardName = String(completedRequest.cardName || "relationship").slice(0, 80);
+            const resultWord = decision === "accept" ? "accepted" : "declined";
+            await Promise.all([
+                recordInboxUpdate(completedRequest.senderUid, {
+                    category: "events", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
+                    body: `${completedRequest.receiverName || "The user"} ${resultWord} your ${cardName} request.`, actorUid: uid
+                }),
+                recordInboxUpdate(completedRequest.senderUid, {
+                    category: "notifications", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
+                    body: `${completedRequest.receiverName || "The user"} ${resultWord} your relationship request.`, actorUid: uid
+                }),
+                recordInboxUpdate(uid, {
+                    category: "events", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
+                    body: `You ${resultWord} ${senderName}'s ${cardName} request.`, actorUid: completedRequest.senderUid
+                })
+            ].map(promise => promise.catch(error => console.warn("Relationship decision update save failed:", error.message))));
 
             res.json({
                 success: true,
