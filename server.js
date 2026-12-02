@@ -2019,6 +2019,54 @@ app.get(
     }
 );
 
+app.get("/leaderboard/weekly-stars", authenticateUser, requireFirebase, async (req, res) => {
+    try {
+        const now = new Date();
+        const weekStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+        weekStart.setUTCDate(weekStart.getUTCDate() - ((weekStart.getUTCDay() + 6) % 7));
+
+        const snapshot = await db.collection("admin_logs")
+            .where("type", "==", "gift")
+            .limit(2000)
+            .get();
+        const scores = new Map();
+        for (const doc of snapshot.docs) {
+            const data = doc.data() || {};
+            const createdAt = data.createdAt?.toDate ? data.createdAt.toDate() : null;
+            const hostUid = data.hostUid || "";
+            if (!createdAt || createdAt < weekStart || !validUid(hostUid)) continue;
+            const current = scores.get(hostUid) || { uid: hostUid, score: 0, gifts: 0 };
+            current.score += Number(data.coins || 0);
+            current.gifts += Number(data.quantity || 1);
+            scores.set(hostUid, current);
+        }
+
+        const top = [...scores.values()]
+            .sort((a, b) => b.score - a.score || b.gifts - a.gifts)
+            .slice(0, 100);
+        const leaderboard = await Promise.all(top.map(async (entry, index) => {
+            const userDoc = await db.collection("users").doc(entry.uid).get();
+            const user = userDoc.exists ? userDoc.data() || {} : {};
+            return {
+                rank: index + 1,
+                uid: entry.uid,
+                name: String(user.displayName || user.name || "KK Live User").slice(0, 80),
+                photoUrl: String(user.photoUrl || user.avatarUrl || "").slice(0, 500),
+                score: entry.score,
+                gifts: entry.gifts
+            };
+        }));
+        return res.json({
+            success: true,
+            weekStartsAt: weekStart.toISOString(),
+            weeklyStars: leaderboard
+        });
+    } catch (error) {
+        console.error("Weekly Star leaderboard error:", error);
+        return sendError(res, 500, "Unable to load the Weekly Star leaderboard.");
+    }
+});
+
 app.get(
     "/admin/gifts",
     authenticateUser,
