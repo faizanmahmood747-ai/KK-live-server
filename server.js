@@ -1,8 +1,7 @@
 import express from "express";
-import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { AccessToken } from "livekit-server-sdk";
 import admin from "firebase-admin";
-import nodemailer from "nodemailer";
 
 const app = express();
 app.use((req, res, next) => {
@@ -133,201 +132,12 @@ function dateValue() {
     return admin.firestore.FieldValue.serverTimestamp();
 }
 
-async function recordInboxUpdate(uid, update) {
-    if (!firebaseReady || !validUid(uid)) return;
-    await db.collection("users").doc(uid).collection("inbox_updates").add({
-        category: update.category === "events" ? "events" : "notifications",
-        type: String(update.type || "activity").slice(0, 40),
-        title: String(update.title || "K.K Live update").slice(0, 100),
-        body: String(update.body || "").slice(0, 240),
-        actorUid: String(update.actorUid || "").slice(0, 150),
-        isRead: false,
-        createdAt: dateValue()
-    });
-}
-
-async function sendPushNotification(uid, title, body, data = {}) {
-    if (!firebaseReady || !validUid(uid)) return;
-    const tokens = await db.collection("users").doc(uid).collection("fcmTokens").get();
-    await Promise.allSettled(tokens.docs.map(async tokenDoc => {
-        const token = tokenDoc.get("token");
-        if (!validText(token, 4096)) return;
-        try {
-            const safeData = Object.fromEntries(
-                Object.entries(data).map(([key, value]) => [key, String(value ?? "")])
-            );
-            await admin.messaging().send({
-                token,
-                notification: { title, body },
-                data: safeData
-            });
-        } catch (error) {
-            const code = error?.code || "";
-            if (code.includes("registration-token-not-registered") || code.includes("invalid-registration-token")) {
-                await tokenDoc.ref.delete().catch(() => {});
-            }
-            console.warn("Push notification delivery failed:", code || error.message);
-        }
-    }));
-}
-
 function sendError(res, status, message) {
     return res.status(status).json({
         success: false,
         message
     });
 }
-
-function normalizeEmail(email) {
-    return String(email || "").trim().toLowerCase();
-}
-
-function emailOtpDocId(email) {
-    return createHash("sha256").update(email).digest("hex");
-}
-
-function hashEmailOtp(email, code) {
-    const secret = process.env.EMAIL_OTP_SECRET || process.env.GMAIL_APP_PASSWORD;
-    if (!secret) throw new Error("EMAIL_OTP_SECRET_MISSING");
-    return createHmac("sha256", secret.replace(/\s/g, ""))
-        .update(`${email}:${code}`)
-        .digest("hex");
-}
-
-function otpMatches(expected, actual) {
-    const expectedBytes = Buffer.from(String(expected || ""), "hex");
-    const actualBytes = Buffer.from(String(actual || ""), "hex");
-    return expectedBytes.length === actualBytes.length &&
-        expectedBytes.length > 0 &&
-        timingSafeEqual(expectedBytes, actualBytes);
-}
-
-function gmailTransport() {
-    const user = process.env.GMAIL_USER;
-    const pass = process.env.GMAIL_APP_PASSWORD;
-    if (!user || !pass) throw new Error("GMAIL_SMTP_NOT_CONFIGURED");
-    return nodemailer.createTransport({
-        service: "gmail",
-        auth: { user, pass: pass.replace(/\s/g, "") }
-    });
-}
-
-app.post("/auth/signup/send-code", requireFirebase, async (req, res) => {
-    try {
-        const email = normalizeEmail(req.body?.email);
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
-            return sendError(res, 400, "Enter a valid Gmail address.");
-        }
-
-        try {
-            await admin.auth().getUserByEmail(email);
-            return sendError(res, 409, "This email already has an account. Please log in.");
-        } catch (error) {
-            if (error.code !== "auth/user-not-found") throw error;
-        }
-
-        const otpRef = db.collection("email_signup_otps").doc(emailOtpDocId(email));
-        const previousOtp = await otpRef.get();
-        const now = Date.now();
-        const sentAtMs = Number(previousOtp.get("sentAtMs") || 0);
-        if (sentAtMs && now - sentAtMs < 60_000) {
-            return sendError(res, 429, "Please wait one minute before requesting another code.");
-        }
-
-        const code = String(randomInt(100000, 1000000));
-        await otpRef.set({
-            email,
-            codeHash: hashEmailOtp(email, code),
-            attempts: 0,
-            sentAtMs: now,
-            expiresAtMs: now + 10 * 60 * 1000
-        });
-
-        try {
-            await gmailTransport().sendMail({
-                from: `K.K Live <${process.env.GMAIL_USER}>`,
-                to: email,
-                subject: "Your K.K Live signup code",
-                text: `Your K.K Live verification code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`,
-                html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:24px;color:#17120a"><h2>K.K Live verification</h2><p>Enter this code in K.K Live to create your account:</p><p style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#a36a00">${code}</p><p>This code expires in 10 minutes. If you did not request it, ignore this email.</p></div>`
-            });
-        } catch (error) {
-            await otpRef.delete().catch(() => {});
-            console.error("Signup verification email error:", error.message);
-            return sendError(res, 502, "Could not send the code. Check the Gmail app password in Vercel.");
-        }
-
-        return res.json({ success: true, message: "Verification code sent to your email." });
-    } catch (error) {
-        console.error("Signup code request error:", error);
-        return sendError(res, 500, "Could not send a signup code.");
-    }
-});
-
-app.post("/auth/signup/verify-code", requireFirebase, async (req, res) => {
-    let createdUser = null;
-    try {
-        const email = normalizeEmail(req.body?.email);
-        const code = String(req.body?.code || "").trim();
-        const name = String(req.body?.name || "").trim().slice(0, 80);
-        const password = String(req.body?.password || "");
-        const country = String(req.body?.country || "Pakistan").trim().slice(0, 80);
-
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || !/^\d{6}$/.test(code)) {
-            return sendError(res, 400, "Enter the email and 6-digit code correctly.");
-        }
-        if (!name || password.length < 6) {
-            return sendError(res, 400, "Enter your name and a password of at least 6 characters.");
-        }
-
-        const otpRef = db.collection("email_signup_otps").doc(emailOtpDocId(email));
-        const otpDoc = await otpRef.get();
-        if (!otpDoc.exists) return sendError(res, 400, "Request a new code first.");
-        const otp = otpDoc.data() || {};
-        if (Date.now() > Number(otp.expiresAtMs || 0)) {
-            await otpRef.delete().catch(() => {});
-            return sendError(res, 410, "The code expired. Request a new one.");
-        }
-        if (Number(otp.attempts || 0) >= 5) {
-            return sendError(res, 429, "Too many incorrect attempts. Request a new code.");
-        }
-        if (!otpMatches(otp.codeHash, hashEmailOtp(email, code))) {
-            await otpRef.update({ attempts: admin.firestore.FieldValue.increment(1) });
-            return sendError(res, 400, "That code is incorrect. Check Gmail and try again.");
-        }
-
-        createdUser = await admin.auth().createUser({
-            email,
-            password,
-            displayName: name,
-            emailVerified: true
-        });
-        const userData = {
-            name,
-            displayName: name,
-            email,
-            country,
-            uid: createdUser.uid,
-            coins: 0,
-            vipLevel: 0,
-            createdAt: dateValue()
-        };
-        await db.collection("users").doc(createdUser.uid).set(userData, { merge: true });
-        const customToken = await admin.auth().createCustomToken(createdUser.uid);
-        await otpRef.delete();
-        return res.json({ success: true, customToken, message: "Email verified and account created." });
-    } catch (error) {
-        if (createdUser?.uid) {
-            await db.collection("users").doc(createdUser.uid).delete().catch(() => {});
-            await admin.auth().deleteUser(createdUser.uid).catch(() => {});
-        }
-        if (error.code === "auth/email-already-exists") {
-            return sendError(res, 409, "This email already has an account. Please log in.");
-        }
-        console.error("Signup code verification error:", error);
-        return sendError(res, 500, "Could not verify the code or create the account.");
-    }
-});
 
 // =====================================
 // AUTHENTICATION
@@ -621,53 +431,6 @@ app.get("/inbox/people", authenticateUser, requireFirebase, async (req, res) => 
     }
 });
 
-app.get("/inbox/updates", authenticateUser, requireFirebase, async (req, res) => {
-    try {
-        const category = req.query.category;
-        if (!["events", "notifications"].includes(category)) {
-            return sendError(res, 400, "Choose Events or Notifications.");
-        }
-        const snapshot = await db.collection("users").doc(req.user.uid)
-            .collection("inbox_updates").where("category", "==", category).limit(100).get();
-        const updates = snapshot.docs.map(doc => {
-            const data = doc.data() || {};
-            const createdAt = data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : "";
-            return {
-                id: doc.id,
-                type: data.type || "activity",
-                title: data.title || "K.K Live update",
-                body: data.body || "",
-                actorUid: data.actorUid || "",
-                isRead: Boolean(data.isRead),
-                createdAt,
-                sortTime: createdAt ? Date.parse(createdAt) : 0
-            };
-        }).sort((a, b) => b.sortTime - a.sortTime).map(({ sortTime, ...item }) => item);
-        return res.json({ success: true, updates });
-    } catch (error) {
-        console.error("Inbox updates error:", error);
-        return sendError(res, 500, "Unable to load Inbox updates.");
-    }
-});
-
-app.post("/inbox/updates/read", authenticateUser, requireFirebase, async (req, res) => {
-    try {
-        const category = req.body?.category;
-        if (!["events", "notifications"].includes(category)) {
-            return sendError(res, 400, "Choose Events or Notifications.");
-        }
-        const snapshot = await db.collection("users").doc(req.user.uid)
-            .collection("inbox_updates").where("category", "==", category).limit(100).get();
-        const batch = db.batch();
-        snapshot.docs.forEach(doc => batch.update(doc.ref, { isRead: true }));
-        if (!snapshot.empty) await batch.commit();
-        return res.json({ success: true, markedRead: snapshot.size });
-    } catch (error) {
-        console.error("Inbox update read error:", error);
-        return sendError(res, 500, "Unable to mark Inbox updates as read.");
-    }
-});
-
 app.post("/follow/:targetUid", authenticateUser, requireFirebase, async (req, res) => {
     try {
         const uid = req.user.uid;
@@ -722,57 +485,6 @@ app.post("/notifications/register", authenticateUser, requireFirebase, async (re
     } catch (error) {
         console.error("Notification token registration error:", error);
         return sendError(res, 500, "Could not register this device for notifications.");
-    }
-});
-
-app.post("/notifications/live-start", authenticateUser, requireFirebase, async (req, res) => {
-    try {
-        const hostUid = req.user.uid;
-        const liveType = req.body?.liveType;
-        const roomName = String(req.body?.roomName || "").trim();
-        const roomTitle = String(req.body?.roomTitle || "").trim().slice(0, 100);
-        if (!["video", "voice"].includes(liveType) || !validText(roomName, 150)) {
-            return sendError(res, 400, "Live room details are invalid.");
-        }
-
-        let isActiveHostRoom = false;
-        if (liveType === "video") {
-            const liveSnapshot = await db.collection("live_sessions")
-                .where("roomName", "==", roomName).limit(20).get();
-            isActiveHostRoom = liveSnapshot.docs.some(doc => {
-                const session = doc.data() || {};
-                return session.hostUid === hostUid && session.status === "live";
-            });
-        } else {
-            const audioRoom = await db.collection("audio_rooms").doc(hostUid).get();
-            const room = audioRoom.exists ? audioRoom.data() || {} : {};
-            isActiveHostRoom = room.ownerUid === hostUid && room.roomName === roomName && room.status === "active";
-        }
-        if (!isActiveHostRoom) return sendError(res, 409, "Start your live room before notifying followers.");
-
-        const [followers, hostProfile] = await Promise.all([
-            db.collection("users").doc(hostUid).collection("followers").limit(500).get(),
-            db.collection("users").doc(hostUid).get()
-        ]);
-        const host = hostProfile.exists ? hostProfile.data() || {} : {};
-        const hostName = String(host.displayName || host.name || "A K.K Live host").slice(0, 80);
-        const title = `${hostName} is live now`;
-        const body = `${roomTitle || (liveType === "voice" ? "Voice room" : "Video live")} is live. Open K.K Live to join.`;
-
-        await Promise.allSettled(followers.docs.map(doc => {
-            const followerUid = doc.get("uid") || doc.id;
-            if (!validUid(followerUid) || followerUid === hostUid) return Promise.resolve();
-            return sendPushNotification(followerUid, title, body, {
-                type: "live_started",
-                liveType,
-                hostUid,
-                roomName
-            });
-        }));
-        return res.json({ success: true, followersNotified: followers.size });
-    } catch (error) {
-        console.error("Live start notification error:", error);
-        return sendError(res, 500, "Could not notify followers about this live.");
     }
 });
 
@@ -865,13 +577,6 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
         });
         // Notification delivery is best-effort: a push failure must not undo a saved message.
         try {
-            await recordInboxUpdate(otherUid, {
-                category: "notifications",
-                type: "message",
-                title: "New message",
-                body: "You received a new K.K Live message. Open Inbox to read it.",
-                actorUid: uid
-            }).catch(error => console.warn("Inbox message update save failed:", error.message));
             const [recipientTokens, senderProfile, recipientProfile] = await Promise.all([
                 db.collection("users").doc(otherUid).collection("fcmTokens").get(),
                 db.collection("users").doc(uid).get(),
@@ -1343,34 +1048,6 @@ app.post(
                     createdAt: dateValue()
                 });
             });
-
-            const [senderProfile, hostProfile] = await Promise.all([
-                db.collection("users").doc(senderUid).get(),
-                db.collection("users").doc(hostUid).get()
-            ]);
-            const senderName = String((senderProfile.exists && (senderProfile.get("displayName") || senderProfile.get("name"))) || "A user").slice(0, 80);
-            const hostName = String((hostProfile.exists && (hostProfile.get("displayName") || hostProfile.get("name"))) || "A user").slice(0, 80);
-            await Promise.all([
-                recordInboxUpdate(hostUid, {
-                    category: "events", type: "gift_received", title: "Gift received",
-                    body: `${senderName} sent ${quantity} ${gift.name}${quantity > 1 ? "s" : ""}.`, actorUid: senderUid
-                }),
-                recordInboxUpdate(hostUid, {
-                    category: "notifications", type: "gift_received", title: "New gift",
-                    body: `${senderName} sent you ${quantity} ${gift.name}${quantity > 1 ? "s" : ""}.`, actorUid: senderUid
-                }),
-                recordInboxUpdate(senderUid, {
-                    category: "events", type: "gift_sent", title: "Gift sent",
-                    body: `You sent ${quantity} ${gift.name}${quantity > 1 ? "s" : ""} to ${hostName}.`, actorUid: hostUid
-                })
-            ].map(promise => promise.catch(error => console.warn("Gift Inbox update save failed:", error.message))));
-
-            await sendPushNotification(
-                hostUid,
-                "You received a gift",
-                `${senderName} sent you ${quantity} ${gift.name}${quantity > 1 ? "s" : ""}.`,
-                { type: "gift_received", senderUid, giftId }
-            ).catch(error => console.warn("Gift push failed:", error.message));
 
             res.json({
                 success: true,
@@ -2287,35 +1964,14 @@ app.post(
             const visitorPhoto = String(visitor.photoUrl || visitor.avatarUrl || "").slice(0, 500);
             const visitorCountry = String(visitor.country || "").slice(0, 80);
 
-            const visitorRef = db.collection("users").doc(targetUid)
-                .collection("visitors").doc(visitorUid);
-            const previousVisit = await visitorRef.get();
-            const lastVisitDate = previousVisit.exists
-                ? previousVisit.get("visitedAt")?.toDate?.()
-                : null;
-            const shouldNotifyVisit = !lastVisitDate || Date.now() - lastVisitDate.getTime() >= 24 * 60 * 60 * 1000;
-
-            await visitorRef.set({
+            await db.collection("users").doc(targetUid)
+                .collection("visitors").doc(visitorUid).set({
                     visitorUid,
                     visitorName,
                     visitorPhoto,
                     visitorCountry,
                     visitedAt: dateValue()
                 }, { merge: true });
-
-            await recordInboxUpdate(targetUid, {
-                category: "events", type: "profile_visit", title: "New profile visitor",
-                body: `${visitorName} visited your profile.`, actorUid: visitorUid
-            }).catch(error => console.warn("Visitor event save failed:", error.message));
-
-            if (shouldNotifyVisit) {
-                await sendPushNotification(
-                    targetUid,
-                    "New profile visitor",
-                    `${visitorName} visited your profile.`,
-                    { type: "profile_visit", visitorUid }
-                ).catch(error => console.warn("Visitor push failed:", error.message));
-            }
 
             return res.json({
                 success: true,
@@ -2539,8 +2195,6 @@ app.post(
             const receiverRef = db.collection("users").doc(receiverUid);
             const walletRef = db.collection("wallets").doc(senderUid);
             const requestRef = db.collection("relationship_requests").doc();
-            let senderDisplayName = "User";
-            let receiverDisplayName = "User";
 
             await db.runTransaction(async transaction => {
                 const [
@@ -2559,8 +2213,6 @@ app.post(
 
                 const sender = senderDoc.exists ? senderDoc.data() : {};
                 const receiver = receiverDoc.data();
-                senderDisplayName = sender.name || sender.username || "User";
-                receiverDisplayName = receiver.name || receiver.username || "User";
                 const wallet = walletDoc.exists ? walletDoc.data() : {};
 
                 if (
@@ -2615,28 +2267,6 @@ app.post(
                     createdAt: dateValue()
                 });
             });
-
-            await Promise.all([
-                recordInboxUpdate(receiverUid, {
-                    category: "notifications", type: "friend_request", title: "New friend request",
-                    body: `${senderDisplayName} sent you a relationship request.`, actorUid: senderUid
-                }),
-                recordInboxUpdate(receiverUid, {
-                    category: "events", type: "friend_request", title: "Relationship request received",
-                    body: `${senderDisplayName} sent you a ${card.name} request.`, actorUid: senderUid
-                }),
-                recordInboxUpdate(senderUid, {
-                    category: "events", type: "friend_request_sent", title: "Request sent",
-                    body: `Your ${card.name} request was sent to ${receiverDisplayName}.`, actorUid: receiverUid
-                })
-            ].map(promise => promise.catch(error => console.warn("Relationship Inbox update save failed:", error.message))));
-
-            await sendPushNotification(
-                receiverUid,
-                "New friend request",
-                `${senderDisplayName} sent you a ${card.name} request. Open K.K Live to respond.`,
-                { type: "friend_request", senderUid, requestId: requestRef.id }
-            ).catch(error => console.warn("Friend request push failed:", error.message));
 
             res.json({
                 success: true,
@@ -2929,26 +2559,6 @@ app.post(
                     });
                 }
             });
-
-            const completedRequestDoc = await requestRef.get();
-            const completedRequest = completedRequestDoc.exists ? completedRequestDoc.data() : {};
-            const senderName = String(completedRequest.senderName || "A user").slice(0, 80);
-            const cardName = String(completedRequest.cardName || "relationship").slice(0, 80);
-            const resultWord = decision === "accept" ? "accepted" : "declined";
-            await Promise.all([
-                recordInboxUpdate(completedRequest.senderUid, {
-                    category: "events", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
-                    body: `${completedRequest.receiverName || "The user"} ${resultWord} your ${cardName} request.`, actorUid: uid
-                }),
-                recordInboxUpdate(completedRequest.senderUid, {
-                    category: "notifications", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
-                    body: `${completedRequest.receiverName || "The user"} ${resultWord} your relationship request.`, actorUid: uid
-                }),
-                recordInboxUpdate(uid, {
-                    category: "events", type: `friend_request_${decision}`, title: `Request ${resultWord}`,
-                    body: `You ${resultWord} ${senderName}'s ${cardName} request.`, actorUid: completedRequest.senderUid
-                })
-            ].map(promise => promise.catch(error => console.warn("Relationship decision update save failed:", error.message))));
 
             res.json({
                 success: true,
