@@ -1,6 +1,7 @@
 import express from "express";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import { AccessToken } from "livekit-server-sdk";
+import { AccessToken, TrackSource } from "livekit-server-sdk";
+import { registerAudioRoomRoutes } from "./audioRoomRoutes.js";
 import admin from "firebase-admin";
 import nodemailer from "nodemailer";
 
@@ -920,52 +921,36 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
 // LIVEKIT TOKEN
 // =====================================
 
-app.get("/token", authenticateUser, async (req, res) => {
+app.get("/token", authenticateUser, requireFirebase, async (req, res) => {
     try {
-        if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-            return sendError(res, 500, "LiveKit is not configured.");
-        }
-
+        if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) return sendError(res, 500, "LiveKit is not configured.");
         const { room } = req.query;
         const identity = req.user.uid;
-
-        if (!validText(room, 100) || !validUid(identity)) {
-            return sendError(res, 400, "A valid room name is required.");
-        }
-
-        const token = new AccessToken(
-            LIVEKIT_API_KEY,
-            LIVEKIT_API_SECRET,
-            {
-                identity,
-                ttl: "6h"
-            }
-        );
-
+        if (!validText(room, 180) || !validUid(identity) || typeof room !== "string" || !room.startsWith("live_")) return sendError(res, 400, "A valid live room is required.");
+        const sessionId = room.slice("live_".length);
+        if (!sessionId || sessionId.length > 150 || room !== `live_${sessionId}`) return sendError(res, 400, "A valid live room is required.");
+        const sessionSnapshot = await db.collection("live_sessions").doc(sessionId).get();
+        if (!sessionSnapshot.exists) return sendError(res, 404, "Live session not found.");
+        const session = sessionSnapshot.data() || {};
+        const roomName = String(session.roomName || `live_${sessionId}`);
+        const isHost = session.hostUid === identity;
+        if (roomName !== room || (isHost ? !["starting", "live"].includes(session.status) : session.status !== "live")) return sendError(res, 409, "This live room is not available.");
+        const canPublish = isHost;
+        const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, ttl: "6h" });
         token.addGrant({
             roomJoin: true,
-            room: room.trim(),
-            canPublish: true,
+            room,
+            canPublish,
+            canPublishSources: canPublish ? [TrackSource.MICROPHONE, TrackSource.CAMERA] : [],
             canSubscribe: true,
             canPublishData: true
         });
-
-        const jwt = await token.toJwt();
-
-        return res.json({
-            success: true,
-            token: jwt,
-            url: LIVEKIT_URL,
-            room: room.trim(),
-            identity
-        });
+        return res.json({ success: true, token: await token.toJwt(), url: LIVEKIT_URL, room, identity, canPublish });
     } catch (error) {
-        console.error("LiveKit token error:", error);
-        return sendError(res, 500, "Unable to create LiveKit token.");
+        console.error("LiveKit token error:", error.message);
+        return sendError(res, 500, "Unable to create live room token.");
     }
-});
-// =====================================
-// VIP PLANS
+});// VIP PLANS
 // =====================================
 
 app.get(
@@ -3130,8 +3115,13 @@ app.use((error, req, res, next) => {
 // EXPORT APP FOR VERCEL
 // =====================================
 
+registerAudioRoomRoutes(app, {
+    authenticateUser,
+    requireFirebase,
+    db,
+    livekitUrl: LIVEKIT_URL,
+    livekitApiKey: LIVEKIT_API_KEY,
+    livekitApiSecret: LIVEKIT_API_SECRET,
+    sendError
+});
 export default app;
-
-
-
-
