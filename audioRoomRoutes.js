@@ -276,6 +276,7 @@ export function registerAudioRoomRoutes(app, {
             const roomName = String(session.roomName || `live_${sessionId}`);
             const uid = req.user.uid;
             if (session.status !== "live" || roomName !== `live_${sessionId}`) return sendError(res, 409, "This live session is not active.");
+            if (safeList(session.removedGuestUids).includes(uid)) return sendError(res, 403, "The host removed you from this live.");
             if (!session.guestInvites || typeof session.guestInvites !== "object" || !session.guestInvites[uid]) return sendError(res, 403, "The host has not invited you to join this live.");
             const inviteCount = Object.keys(session.guestInvites).length;
             if (inviteCount > 3) return sendError(res, 409, "This live has reached its guest limit.");
@@ -316,6 +317,32 @@ export function registerAudioRoomRoutes(app, {
         } catch (error) {
             console.error("Live report error:", error.message);
             return sendError(res, 500, "Unable to submit live report.");
+        }
+    });
+
+    app.post("/live/moderate", authenticateUser, requireFirebase, async (req, res) => {
+        try {
+            const { sessionId, targetUid, action } = req.body || {};
+            if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 150 || !validUid(targetUid) || !["remove", "block"].includes(action)) return sendError(res, 400, "Invalid live moderation request.");
+            const ref = db.collection("live_sessions").doc(sessionId);
+            const snapshot = await ref.get();
+            if (!snapshot.exists) return sendError(res, 404, "Live session not found.");
+            const session = snapshot.data() || {};
+            if (session.hostUid !== req.user.uid) return sendError(res, 403, "Only the host can moderate this live.");
+            if (targetUid === session.hostUid) return sendError(res, 400, "The host cannot be removed from their own live.");
+            const invites = session.guestInvites && typeof session.guestInvites === "object" ? { ...session.guestInvites } : {};
+            delete invites[targetUid];
+            const changes = { guestInvites: invites, updatedAt: Date.now(), removedGuestUids: [...new Set([...safeList(session.removedGuestUids), targetUid])] };
+            if (action === "block") changes.blockedUids = [...new Set([...safeList(session.blockedUids), targetUid])];
+            await ref.set(changes, { merge: true });
+            if (roomService) {
+                try { await roomService.removeParticipant(String(session.roomName || `live_${sessionId}`), targetUid); }
+                catch (error) { console.warn("Live moderation disconnect did not find a connected participant:", error.message); }
+            }
+            return res.json({ success: true, action, targetUid });
+        } catch (error) {
+            console.error("Live moderation error:", error.message);
+            return sendError(res, 500, "Live moderation failed.");
         }
     });
 }

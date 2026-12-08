@@ -934,6 +934,8 @@ app.get("/token", authenticateUser, requireFirebase, async (req, res) => {
         const session = sessionSnapshot.data() || {};
         const roomName = String(session.roomName || `live_${sessionId}`);
         const isHost = session.hostUid === identity;
+        const blockedUids = Array.isArray(session.blockedUids) ? session.blockedUids : [];
+        if (blockedUids.includes(identity)) return sendError(res, 403, "The host blocked you from this live.");
         if (roomName !== room || (isHost ? !["starting", "live"].includes(session.status) : session.status !== "live")) return sendError(res, 409, "This live room is not available.");
         const canPublish = isHost;
         const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, ttl: "6h" });
@@ -1270,6 +1272,14 @@ app.post(
                 return sendError(res, 400, "You cannot send gifts to yourself.");
             }
 
+            const isAudioRoomGift = sessionId === `kk_audio_${hostUid}`;
+            if (isAudioRoomGift) {
+                const audioRoom = await db.collection("audio_rooms").doc(hostUid).get();
+                if (!audioRoom.exists || audioRoom.get("status") !== "active" || (audioRoom.get("roomName") && audioRoom.get("roomName") !== sessionId)) {
+                    return sendError(res, 409, "This audio room is not live.");
+                }
+            }
+
             const totalCoins = gift.price * quantity;
 
             const senderWallet = db.collection("wallets").doc(senderUid);
@@ -1335,6 +1345,19 @@ app.post(
             ]);
             const senderName = String((senderProfile.exists && (senderProfile.get("displayName") || senderProfile.get("name"))) || "A user").slice(0, 80);
             const hostName = String((hostProfile.exists && (hostProfile.get("displayName") || hostProfile.get("name"))) || "A user").slice(0, 80);
+            if (isAudioRoomGift) {
+                const giftLabel = quantity > 1 ? `${quantity} ${gift.name}s` : gift.name;
+                await db.collection("audio_rooms").doc(hostUid).collection("events").add({
+                    type: "gift",
+                    senderUid,
+                    senderName,
+                    giftName: gift.name,
+                    emoji: gift.emoji,
+                    quantity,
+                    displayText: `${senderName} sent ${giftLabel} ${gift.emoji}`,
+                    createdAt: Date.now()
+                }).catch(error => console.warn("Audio gift event broadcast failed:", error.message));
+            }
             await Promise.all([
                 recordInboxUpdate(hostUid, {
                     category: "events", type: "gift_received", title: "Gift received",
