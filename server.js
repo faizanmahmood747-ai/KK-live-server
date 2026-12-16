@@ -2,8 +2,20 @@ import express from "express";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { AccessToken, TrackSource } from "livekit-server-sdk";
 import { registerAudioRoomRoutes } from "./audioRoomRoutes.js";
-import admin from "firebase-admin";
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
 import nodemailer from "nodemailer";
+// Keep existing call sites compatible with the modular Firebase Admin SDK.
+const admin = {
+    apps: getApps(),
+    initializeApp,
+    credential: { cert },
+    auth: getAuth,
+    firestore: Object.assign(getFirestore, { FieldValue, Timestamp }),
+    messaging: getMessaging
+};
 
 const app = express();
 app.use((req, res, next) => {
@@ -39,15 +51,30 @@ let firebaseReady = false;
 
 try {
     if (!admin.apps.length) {
-        const serviceAccount = JSON.parse(
-            process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-        );
-
-        admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount)
-        });
+        const rawJson = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").replace(/^\uFEFF/, "").trim();
+        const rawBase64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 || "").trim();
+        if (!rawJson && !rawBase64) throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing.");
+        const candidates = [];
+        if (rawBase64) candidates.push(Buffer.from(rawBase64, "base64").toString("utf8").replace(/^\uFEFF/, "").trim());
+        if (rawJson) {
+            const inlineBase64 = rawJson.match(/^base64\s*:\s*([A-Za-z0-9+/=\s]+)$/i);
+            if (inlineBase64) candidates.push(Buffer.from(inlineBase64[1].replace(/\s/g, ""), "base64").toString("utf8").replace(/^\uFEFF/, "").trim());
+            candidates.push(rawJson);
+        }
+        let serviceAccount = null;
+        let parseError = null;
+        for (const candidate of candidates) {
+            try {
+                let parsed = JSON.parse(candidate);
+                if (typeof parsed === "string") parsed = JSON.parse(parsed);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) { serviceAccount = parsed; break; }
+            } catch (error) { parseError = error; }
+        }
+        if (!serviceAccount) throw new Error(`Firebase service-account JSON is invalid${parseError?.message ? `: ${parseError.message}` : "."}`);
+        if (serviceAccount.type !== "service_account" || !serviceAccount.project_id || !serviceAccount.client_email || !serviceAccount.private_key) throw new Error("Firebase service-account JSON is missing required fields.");
+        serviceAccount.private_key = String(serviceAccount.private_key).replace(/\\n/g, "\n");
+        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
     }
-
     firebaseReady = true;
     console.log("Firebase initialized successfully.");
 } catch (error) {
