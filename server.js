@@ -1,8 +1,21 @@
 import express from "express";
 import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import { AccessToken } from "livekit-server-sdk";
-import admin from "firebase-admin";
+import { AccessToken, TrackSource } from "livekit-server-sdk";
+import { registerAudioRoomRoutes } from "./audioRoomRoutes.js";
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
 import nodemailer from "nodemailer";
+// Keep existing call sites compatible with the modular Firebase Admin SDK.
+const admin = {
+    apps: getApps(),
+    initializeApp,
+    credential: { cert },
+    auth: getAuth,
+    firestore: Object.assign(getFirestore, { FieldValue, Timestamp }),
+    messaging: getMessaging
+};
 
 const app = express();
 app.use((req, res, next) => {
@@ -38,15 +51,30 @@ let firebaseReady = false;
 
 try {
     if (!admin.apps.length) {
-        const serviceAccount = JSON.parse(
-            process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-        );
-
-        admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount)
-        });
+        const rawJson = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").replace(/^\uFEFF/, "").trim();
+        const rawBase64 = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 || "").trim();
+        if (!rawJson && !rawBase64) throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing.");
+        const candidates = [];
+        if (rawBase64) candidates.push(Buffer.from(rawBase64, "base64").toString("utf8").replace(/^\uFEFF/, "").trim());
+        if (rawJson) {
+            const inlineBase64 = rawJson.match(/^base64\s*:\s*([A-Za-z0-9+/=\s]+)$/i);
+            if (inlineBase64) candidates.push(Buffer.from(inlineBase64[1].replace(/\s/g, ""), "base64").toString("utf8").replace(/^\uFEFF/, "").trim());
+            candidates.push(rawJson);
+        }
+        let serviceAccount = null;
+        let parseError = null;
+        for (const candidate of candidates) {
+            try {
+                let parsed = JSON.parse(candidate);
+                if (typeof parsed === "string") parsed = JSON.parse(parsed);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) { serviceAccount = parsed; break; }
+            } catch (error) { parseError = error; }
+        }
+        if (!serviceAccount) throw new Error(`Firebase service-account JSON is invalid${parseError?.message ? `: ${parseError.message}` : "."}`);
+        if (serviceAccount.type !== "service_account" || !serviceAccount.project_id || !serviceAccount.client_email || !serviceAccount.private_key) throw new Error("Firebase service-account JSON is missing required fields.");
+        serviceAccount.private_key = String(serviceAccount.private_key).replace(/\\n/g, "\n");
+        admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
     }
-
     firebaseReady = true;
     console.log("Firebase initialized successfully.");
 } catch (error) {
@@ -920,52 +948,38 @@ app.post("/messages/:otherUid", authenticateUser, requireFirebase, async (req, r
 // LIVEKIT TOKEN
 // =====================================
 
-app.get("/token", authenticateUser, async (req, res) => {
+app.get("/token", authenticateUser, requireFirebase, async (req, res) => {
     try {
-        if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-            return sendError(res, 500, "LiveKit is not configured.");
-        }
-
+        if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) return sendError(res, 500, "LiveKit is not configured.");
         const { room } = req.query;
         const identity = req.user.uid;
-
-        if (!validText(room, 100) || !validUid(identity)) {
-            return sendError(res, 400, "A valid room name is required.");
-        }
-
-        const token = new AccessToken(
-            LIVEKIT_API_KEY,
-            LIVEKIT_API_SECRET,
-            {
-                identity,
-                ttl: "6h"
-            }
-        );
-
+        if (!validText(room, 180) || !validUid(identity) || typeof room !== "string" || !room.startsWith("live_")) return sendError(res, 400, "A valid live room is required.");
+        const sessionId = room.slice("live_".length);
+        if (!sessionId || sessionId.length > 150 || room !== `live_${sessionId}`) return sendError(res, 400, "A valid live room is required.");
+        const sessionSnapshot = await db.collection("live_sessions").doc(sessionId).get();
+        if (!sessionSnapshot.exists) return sendError(res, 404, "Live session not found.");
+        const session = sessionSnapshot.data() || {};
+        const roomName = String(session.roomName || `live_${sessionId}`);
+        const isHost = session.hostUid === identity;
+        const blockedUids = Array.isArray(session.blockedUids) ? session.blockedUids : [];
+        if (blockedUids.includes(identity)) return sendError(res, 403, "The host blocked you from this live.");
+        if (roomName !== room || (isHost ? !["starting", "live"].includes(session.status) : session.status !== "live")) return sendError(res, 409, "This live room is not available.");
+        const canPublish = isHost;
+        const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, ttl: "6h" });
         token.addGrant({
             roomJoin: true,
-            room: room.trim(),
-            canPublish: true,
+            room,
+            canPublish,
+            canPublishSources: canPublish ? [TrackSource.MICROPHONE, TrackSource.CAMERA] : [],
             canSubscribe: true,
             canPublishData: true
         });
-
-        const jwt = await token.toJwt();
-
-        return res.json({
-            success: true,
-            token: jwt,
-            url: LIVEKIT_URL,
-            room: room.trim(),
-            identity
-        });
+        return res.json({ success: true, token: await token.toJwt(), url: LIVEKIT_URL, room, identity, canPublish });
     } catch (error) {
-        console.error("LiveKit token error:", error);
-        return sendError(res, 500, "Unable to create LiveKit token.");
+        console.error("LiveKit token error:", error.message);
+        return sendError(res, 500, "Unable to create live room token.");
     }
-});
-// =====================================
-// VIP PLANS
+});// VIP PLANS
 // =====================================
 
 app.get(
@@ -1285,6 +1299,14 @@ app.post(
                 return sendError(res, 400, "You cannot send gifts to yourself.");
             }
 
+            const isAudioRoomGift = sessionId === `kk_audio_${hostUid}`;
+            if (isAudioRoomGift) {
+                const audioRoom = await db.collection("audio_rooms").doc(hostUid).get();
+                if (!audioRoom.exists || audioRoom.get("status") !== "active" || (audioRoom.get("roomName") && audioRoom.get("roomName") !== sessionId)) {
+                    return sendError(res, 409, "This audio room is not live.");
+                }
+            }
+
             const totalCoins = gift.price * quantity;
 
             const senderWallet = db.collection("wallets").doc(senderUid);
@@ -1350,6 +1372,19 @@ app.post(
             ]);
             const senderName = String((senderProfile.exists && (senderProfile.get("displayName") || senderProfile.get("name"))) || "A user").slice(0, 80);
             const hostName = String((hostProfile.exists && (hostProfile.get("displayName") || hostProfile.get("name"))) || "A user").slice(0, 80);
+            if (isAudioRoomGift) {
+                const giftLabel = quantity > 1 ? `${quantity} ${gift.name}s` : gift.name;
+                await db.collection("audio_rooms").doc(hostUid).collection("events").add({
+                    type: "gift",
+                    senderUid,
+                    senderName,
+                    giftName: gift.name,
+                    emoji: gift.emoji,
+                    quantity,
+                    displayText: `${senderName} sent ${giftLabel} ${gift.emoji}`,
+                    createdAt: Date.now()
+                }).catch(error => console.warn("Audio gift event broadcast failed:", error.message));
+            }
             await Promise.all([
                 recordInboxUpdate(hostUid, {
                     category: "events", type: "gift_received", title: "Gift received",
@@ -3130,8 +3165,13 @@ app.use((error, req, res, next) => {
 // EXPORT APP FOR VERCEL
 // =====================================
 
+registerAudioRoomRoutes(app, {
+    authenticateUser,
+    requireFirebase,
+    db,
+    livekitUrl: LIVEKIT_URL,
+    livekitApiKey: LIVEKIT_API_KEY,
+    livekitApiSecret: LIVEKIT_API_SECRET,
+    sendError
+});
 export default app;
-
-
-
-
